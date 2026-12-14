@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="300" height="50" viewBox="-1 -4 654 109" fill="#000000">
+  <title>FlashMEM</title>
+  <g id="F">
+    <path d="M0 0H82L65 20H20V56H26L11 84L20 76V100H0Z"/>
+    <path fill="#9D0EB3" d="M30 37H77L65 53H43L17 77L30 53H23Z"/>
+  </g>
+  <path id="l" d="M89 0H108V100H89Z"/>
+  <path id="a" transform="translate(119)" fill-rule="evenodd" d="M35 25C15 25 0 41 0 63S15 101 35 101Q49 101 58 91V100H77V26H58V35Q49 25 35 25ZM39 43C50 43 58 51 58 63S50 83 39 83S19 75 19 63S27 43 39 43Z"/>
+  <path id="s" transform="translate(205)" d="M59 36L49 49Q40 41 29 41C23 41 19 43 19 47C19 57 61 51 61 77C61 93 48 101 30 101Q10 101 0 89L10 76Q20 85 32 85C38 85 42 83 42 79C42 68 1 75 1 49C1 34 13 25 31 25Q48 25 59 36Z"/>
+  <path id="h" transform="translate(276)" d="M0 0H19V35Q27 25 42 25C60 25 70 37 70 57V100H51V60C51 49 46 43 36 43C26 43 19 50 19 62V100H0Z"/>
+  <g id="M" transform="translate(361)">
+    <path d="M0 0H19V100H0ZM79 0H98V100H79Z"/>
+    <path fill="#660874" d="M22 4L49 41L76 4V36L49 73L22 36Z"/>
+  </g>
+  <g id="E" transform="translate(474)">
+    <path d="M0 0H67V18H19V82H67V100H0Z"/>
+    <path fill="#660874" d="M22 41H62V59H22Z"/>
+  </g>
+  <g id="M2" transform="translate(554)">
+    <path d="M0 0H19V100H0ZM79 0H98V100H79Z"/>
+    <path fill="#660874" d="M22 4L49 41L76 4V36L49 73L22 36Z"/>
+  </g>
+</svg>

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="-21 -12 124 124" fill="#000000">
+  <title>FlashMEM</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      #F { fill: #FFFFFF }
+      #bolt { fill: #DA6DED }
+    }
+  </style>
+  <g id="F">
+    <path d="M0 0H82L65 20H20V56H26L11 84L20 76V100H0Z"/>
+    <path id="bolt" fill="#9D0EB3" d="M30 37H77L65 53H43L17 77L30 53H23Z"/>
+  </g>
+</svg>
