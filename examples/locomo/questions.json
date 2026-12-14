@@ -1,0 +1,18 @@
+[
+  {
+    "question": "What type of dog was Andrew looking to adopt based on his living space?",
+    "answer": "smaller dog",
+    "evidence": [
+      "D5:3"
+    ],
+    "category": 4
+  },
+  {
+    "question": "Where does Andrew want to live to give their dog a large, open space to run around?",
+    "answer": "near a park or woods",
+    "evidence": [
+      "D5:7"
+    ],
+    "category": 4
+  }
+]

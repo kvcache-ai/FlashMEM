@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "flashmem"
+version = "0.1.0"
+description = "Document retrieval and KV reuse with FlashMEM on SGLang"
+requires-python = ">=3.10"
+license = {file = "LICENSE"}
+
+[project.optional-dependencies]
+cpu = ["torch>=2.6", "transformers==4.57.1"]
+openai = ["openai>=1.30,<3"]
+
+[tool.setuptools]
+packages = ["flashmem"]
