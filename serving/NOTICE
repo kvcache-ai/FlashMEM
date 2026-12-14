@@ -1,0 +1,11 @@
+FlashMEM serving extensions
+
+Based on SGLang, Copyright SGLang contributors.
+https://github.com/sgl-project/sglang/tree/d2b3c7fb14d97d744b8df198ef45c767237720f6
+Licensed under the Apache License, Version 2.0. See LICENSE in this directory.
+
+The FlashMEM contributors adapted the selector, document KV cache, scoring
+kernels and service tests from the FlashMEM SGLang implementation at
+3819e51585ed3d0379098c940e10659ebbe2d083. The patch modifies SGLang's
+request handling, scheduling, cache management, model attention, rotary
+embeddings and packaging for use with these extensions.
