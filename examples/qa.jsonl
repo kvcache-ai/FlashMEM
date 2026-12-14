@@ -1,0 +1,3 @@
+{"episode_id":"bike","question_id":"1","question_type":"fact","reference":"the bike shop","prediction":"Answer: Bike shop.","correct":true}
+{"episode_id":"bike","question_id":"2","question_type":"time","reference":"Friday afternoon","prediction":"Friday morning","correct":false}
+{"episode_id":"concert","question_id":"1","question_type":"fact","reference":"a violin","prediction":"Violin","correct":true}
