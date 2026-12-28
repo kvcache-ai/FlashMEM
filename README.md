@@ -12,7 +12,7 @@
 
 FlashMEM pairs compact, source-linked memory with efficient LLM serving in SGLang to help agents reason over long interaction histories.
 
-**Demo (1:10)** · FlashMEM vs. full prefill on 100 HotpotQA questions with Qwen3-8B on a single RTX 4090D.
+**Demo Video** FlashMEM's performance with Qwen3-8B on RTX 4090D.
 
 https://github.com/user-attachments/assets/3693df36-cd2c-42d5-bb11-c4c4c673b628
 
