@@ -86,6 +86,8 @@ python -m sglang.launch_server \
 
 </details>
 
+For Qwen3-8B on an RTX 4090 or 4090 D, see [Fast Qwen3 prefill](serving/README.md#fast-qwen3-prefill) for the optional reader optimizations and local CUDA draft.
+
 ### 3. Save KV once and ask two questions
 
 In a second terminal, activate the same environment and run the example.
