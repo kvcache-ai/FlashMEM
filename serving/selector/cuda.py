@@ -1,11 +1,11 @@
-"""Batch draft layers on CUDA and reuse query graphs by sequence length."""
+"""Batch selector layers on CUDA and reuse query graphs by sequence length."""
 
 import torch
 
-from .draft import LocalDraft
+from .model import SelectorModel
 
 
-class CUDADraft(LocalDraft):
+class CUDASelector(SelectorModel):
     backend = "triton"
     layer_batch_size = 4
 

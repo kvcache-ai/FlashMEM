@@ -6,7 +6,7 @@ from importlib.util import find_spec
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from demo import CORPUS, QUESTIONS_FILE, run
+from examples.rag import CORPUS, QUESTIONS_FILE, run
 from flashmem import FlashMEM, FlashMEMConfig
 
 
@@ -37,8 +37,8 @@ class RetrievalTests(unittest.TestCase):
             model="test",
             rate=0.3,
             backend="triton",
-            draft_device="server",
-            draft_model=FlashMEMConfig.draft_model,
+            selector_device="server",
+            selector_model=FlashMEMConfig.selector_model,
             top_k=2,
         )
         sdk = Mock()
@@ -52,7 +52,7 @@ class RetrievalTests(unittest.TestCase):
             }
         ]
         output = io.StringIO()
-        with patch("demo.QUESTIONS_FILE") as questions, redirect_stdout(output):
+        with patch("examples.rag.QUESTIONS_FILE") as questions, redirect_stdout(output):
             questions.read_text.return_value = json.dumps(example)
             run(args, sdk)
         prompt = create.call_args.kwargs["messages"][0]["content"]
@@ -67,10 +67,10 @@ class RetrievalTests(unittest.TestCase):
             FlashMEM({})
         with self.assertRaises(ValueError):
             FlashMEMConfig(recompute_rate=1.1)
-        with self.assertRaisesRegex(ValueError, "draft_device"):
-            FlashMEMConfig(draft_device="unknown")
+        with self.assertRaisesRegex(ValueError, "selector_device"):
+            FlashMEMConfig(selector_device="unknown")
         with self.assertRaisesRegex(ValueError, "model ID"):
-            FlashMEMConfig(draft_device="cpu", draft_model="")
+            FlashMEMConfig(selector_device="cpu", selector_model="")
         rag = FlashMEM({"A": "text"})
         with self.assertRaises(ValueError):
             rag.retrieve("question", top_k=0)

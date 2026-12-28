@@ -1,4 +1,4 @@
-"""Prefill layout, causal attention and the local draft client's wire format."""
+"""Prefill layout, causal attention and the local selector client's wire format."""
 
 import unittest
 from importlib.util import find_spec
@@ -93,7 +93,7 @@ class AttentionTests(unittest.TestCase):
             batch = SimpleNamespace(
                 flashmem_plan=PrefillPlan(3, 1, 4),
                 token_to_kv_pool=SimpleNamespace(get_kv_buffer=lambda _: pool),
-                fetch_mha_one_shot_kv_indices=lambda: torch.tensor(slots),
+                fetch_mha_one_shot_kv_indices=lambda slots=slots: torch.tensor(slots),
             )
             k, v = ordered_kv(batch, 0, pool[0, :2], pool[1, :2])
             torch.testing.assert_close(k, pool[0, slots].flatten(1))
@@ -134,23 +134,40 @@ class AttentionTests(unittest.TestCase):
                 )
 
 
-class CUDADraftClientTests(unittest.TestCase):
-    def test_local_draft_is_lazy_and_checks_settings(self):
-        rag = FlashMEM({"A": "alpha"}, config=FlashMEMConfig(draft_device="cuda"))
+class CUDASelectorClientTests(unittest.TestCase):
+    def test_local_selector_is_lazy_and_checks_settings(self):
+        rag = FlashMEM({"A": "alpha"}, config=FlashMEMConfig(selector_device="cuda"))
         self.assertEqual(list(rag.retrieve("alpha", 1)), ["A"])
         with self.assertRaisesRegex(ValueError, "Triton"):
-            FlashMEMConfig(draft_device="cuda", backend="torch")
+            FlashMEMConfig(selector_device="cuda", backend="torch")
+
+    @unittest.skipUnless(
+        find_spec("torch") and find_spec("transformers"),
+        "Install .[cpu] to import the CUDA selector",
+    )
+    def test_cuda_selector_loaded_once_on_first_use(self):
+        rag = FlashMEM(
+            {"A": "alpha"},
+            config=FlashMEMConfig(selector_device="cuda", selector_model="local-qwen"),
+        )
+        with patch("serving.selector.cuda.CUDASelector") as factory:
+            rag.retrieve("alpha")
+            factory.assert_not_called()
+            rag.select("alpha")
+            rag.select("again")
+            factory.assert_called_once_with("local-qwen")
+            self.assertEqual(factory.return_value.score.call_count, 2)
 
     def test_verified_ids_follow_retrieval_order(self):
         rag = FlashMEM(
             {"A": "alpha", "B": "beta"},
-            config=FlashMEMConfig(draft_device="cuda", recompute_rate=0.4),
+            config=FlashMEMConfig(selector_device="cuda", recompute_rate=0.4),
         )
         client = rag.client
-        draft = client._draft = Mock()
-        draft.prepare.side_effect = ["a", "b"]
-        draft.encode.side_effect = [[1, 2], [3, 4, 5]]
-        draft.score.return_value = {"chunk_lengths": [3, 2], "positions": [1, 4]}
+        selector = client._local_selector = Mock()
+        selector.prepare.side_effect = ["a", "b"]
+        selector.encode.side_effect = [[1, 2], [3, 4, 5]]
+        selector.score.return_value = {"chunk_lengths": [3, 2], "positions": [1, 4]}
         client._post = Mock(
             side_effect=[
                 {"tokens": [1, 2]},
@@ -166,7 +183,7 @@ class CUDADraftClientTests(unittest.TestCase):
         )
         rag.save_kv()
         self.assertEqual(rag.query("test", doc_ids=["B", "A"]).reused_tokens, 3)
-        draft.score.assert_called_once_with(["b", "a"], "test", 0.4)
+        selector.score.assert_called_once_with(["b", "a"], "test", 0.4)
         tokenize, generate = client._post.call_args_list[-2:]
         self.assertEqual(tokenize.args[1]["prompt"], "Question: test\nAnswer:")
         payload = generate.args[1]
@@ -175,9 +192,9 @@ class CUDADraftClientTests(unittest.TestCase):
         self.assertEqual(payload["fusionrag_params"]["recompute_idx"], [1, 4])
 
     def test_reader_mismatch_stops_before_saving(self):
-        rag = FlashMEM({"A": "alpha"}, config=FlashMEMConfig(draft_device="cuda"))
-        rag.client._draft = Mock()
-        rag.client._draft.encode.return_value = [1]
+        rag = FlashMEM({"A": "alpha"}, config=FlashMEMConfig(selector_device="cuda"))
+        rag.client._local_selector = Mock()
+        rag.client._local_selector.encode.return_value = [1]
         rag.client._post = Mock(return_value={"tokens": [2]})
         with self.assertRaisesRegex(ValueError, "token IDs differ"):
             rag.save_kv()

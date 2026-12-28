@@ -1,6 +1,6 @@
 import unittest
 
-from agent import Evidence, Excerpt, Memory, MemoryStore, Source
+from flashmem import Evidence, Excerpt, Memory, MemoryStore, Source
 
 
 class InterfaceTests(unittest.TestCase):

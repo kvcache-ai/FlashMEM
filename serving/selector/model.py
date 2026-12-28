@@ -1,4 +1,4 @@
-"""Shared document cache and query scoring for local Qwen drafts."""
+"""Shared document cache and query scoring for local Qwen selectors."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ def _rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tens
     return x * cos + torch.cat((-right, left), dim=-1) * sin
 
 
-class LocalDraft:
+class SelectorModel:
     """Cache pre-RoPE keys once per passage, then score in retrieval order."""
 
     def __init__(self, model, *, device, dtype):
@@ -38,7 +38,9 @@ class LocalDraft:
     def encode(self, text: str) -> list[int]:
         ids = self.tokenizer.encode(text, add_special_tokens=True)
         if not ids or len(ids) > self.model.config.max_position_embeddings:
-            raise ValueError("Input must be nonempty and fit the draft context window")
+            raise ValueError(
+                "Input must be nonempty and fit the selector context window"
+            )
         return ids
 
     def _capture(self, ids, kind):
@@ -82,7 +84,9 @@ class LocalDraft:
             total = sum(lengths)
             ids = self.encode(query)
             if total + len(ids) > self.model.config.max_position_embeddings:
-                raise ValueError("Documents and query exceed the draft context window")
+                raise ValueError(
+                    "Documents and query exceed the selector context window"
+                )
             tokens = torch.tensor([ids], device=self.model.device)
             q = self._query(tokens).float()
             positions = torch.arange(total + len(ids), device=q.device)[None, :]

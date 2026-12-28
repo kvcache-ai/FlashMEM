@@ -1,10 +1,11 @@
-"""Small, in-memory BM25 index for the example corpus."""
+"""In-memory BM25 baseline for passage retrieval."""
 
 from __future__ import annotations
 
 import math
 import re
 from collections import Counter
+from collections.abc import Mapping
 
 
 def _terms(text: str) -> list[str]:
@@ -14,7 +15,7 @@ def _terms(text: str) -> list[str]:
 class BM25:
     """Rank passages by title and text, breaking ties in insertion order."""
 
-    def __init__(self, documents: dict[str, str]):
+    def __init__(self, documents: Mapping[str, str]):
         self.counts = {name: Counter(_terms(text)) for name, text in documents.items()}
         self.lengths = {
             name: sum(counts.values()) for name, counts in self.counts.items()

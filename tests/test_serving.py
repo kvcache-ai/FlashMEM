@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from serving.client import Client
+from serving import Client, Reader
 from serving.sglang.models.flashmem_selection import (
     FlashMemKeyCache,
     begin,
@@ -61,8 +61,27 @@ class SelectorTests(unittest.TestCase):
         self.assertIn("evicted", req.customized_info["flashmem_selection"][0]["error"])
 
 
+class ReaderTests(unittest.TestCase):
+    @patch("serving.reader.Client")
+    def test_read_uses_external_order_without_retrieval(self, client_cls):
+        client = client_cls.return_value
+        client.prepare.side_effect = ["key-a", "key-b"]
+        client.score.return_value = {"chunk_lengths": [3, 1], "positions": [2]}
+        client.read.return_value = {
+            "text": "ok",
+            "meta_info": {"cached_tokens": 4, "recomputation_rate": 0.25},
+        }
+        reader = Reader({"A": "alpha", "B": "beta"})
+        reader.save_kv()
+        answer = reader.read("alpha", ["B", "A"])
+        self.assertEqual(answer.sources, ("B", "A"))
+        self.assertEqual(client.score.call_args.args[0], ["key-b", "key-a"])
+        self.assertEqual(client.read.call_args.args[0], ["B\nbeta\n\n", "A\nalpha\n\n"])
+        self.assertEqual(answer.reused_tokens, 3)
+
+
 class ClientTests(unittest.TestCase):
-    @patch("flashmem.client.urlopen")
+    @patch("serving.client.urlopen")
     def test_selection_and_reuse_requests(self, urlopen):
         def result(data):
             return io.BytesIO(
@@ -99,7 +118,7 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(data[5]["fusionrag_params"]["recompute_idx"], [1, 3])
         self.assertEqual(data[5]["fusionrag_params"]["prefix_prompt_list"], docs)
 
-    @patch("flashmem.client.urlopen")
+    @patch("serving.client.urlopen")
     def test_protocol_errors(self, urlopen):
         client = Client("http://localhost:30014")
         urlopen.return_value = io.BytesIO(

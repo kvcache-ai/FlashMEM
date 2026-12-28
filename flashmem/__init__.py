@@ -1,5 +1,22 @@
-"""Retrieve passages and reuse their KV states on a FlashMEM worker."""
+"""Agent memory interfaces and passage retrieval."""
 
-from .rag import Answer, FlashMEM, FlashMEMConfig
+from serving.reader import Answer, FlashMEMConfig
 
-__all__ = ["Answer", "FlashMEM", "FlashMEMConfig"]
+from .api import FlashMEM
+from .construction import MemoryBuilder
+from .memory import MemoryStore
+from .retrieval import MemoryRetriever
+from .types import Evidence, Excerpt, Memory, Source
+
+__all__ = [
+    "Answer",
+    "Evidence",
+    "Excerpt",
+    "FlashMEM",
+    "FlashMEMConfig",
+    "Memory",
+    "MemoryBuilder",
+    "MemoryRetriever",
+    "MemoryStore",
+    "Source",
+]

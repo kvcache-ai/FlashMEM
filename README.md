@@ -28,7 +28,7 @@ The same summaries recur across prompts, often in a different order. FlashMEM ke
 
 ### 1. Retrieve evidence locally
 
-Run from the repository root with Python 3.10 or newer. The local BM25 retriever and offline evaluator use the standard library.
+Run from the repository root with Python 3.10 or newer. The [LoCoMo example](examples/rag.py) uses BM25 over raw passages to demonstrate KV reuse. It runs without a memory builder. The local retriever and offline evaluator use the standard library.
 
 ```bash
 python demo.py --mode retrieve
@@ -43,14 +43,14 @@ In LoCoMo conversation `conv-44`, Andrew and Audrey discuss adopting a dog. BM25
 
 #### Try token selection on CPU
 
-The draft model scores the retrieved passages and selects tokens to recompute. Run this step locally without a GPU or SGLang server.
+The selector model scores tokens in the retrieved passages. The target model recomputes KV states at the selected positions. Run this step locally without a GPU or SGLang server.
 
 ```bash
 python -m pip install -e '.[cpu]'
-python demo.py --mode select --draft-device cpu --rate 0.30
+python demo.py --mode select --selector-device cpu --rate 0.30
 ```
 
-The default draft is `Qwen/Qwen2.5-0.5B-Instruct`. Use `--draft-model` to supply a Qwen2 or Qwen3 model ID or local checkpoint.
+The default local selector model is `Qwen/Qwen2.5-0.5B-Instruct`. Use `--selector-model` to supply a Qwen2 or Qwen3 model ID or local checkpoint.
 
 ### 2. Start SGLang
 
@@ -96,7 +96,7 @@ source .venv/bin/activate
 python demo.py --mode reuse --rate 0.30
 ```
 
-By default, SGLang runs both selection and generation. Use `--draft-device cpu` or [`--draft-device cuda`](serving/README.md#qwen3-prefill-and-local-cuda-draft) with `reuse` or `openai` to run the draft locally. The SGLang reader still saves KV and generates answers.
+By default, SGLang runs both selection and generation. Use `--selector-device cpu` or [`--selector-device cuda`](serving/README.md#qwen3-prefill-and-local-cuda-selector) with `reuse` or `openai` to run the selector locally. The SGLang reader still saves KV and generates answers.
 
 In Python, `save_kv()` caches each passage independently. Each `query()` ranks passages and selects tokens in the retrieved order before generation.
 
@@ -121,7 +121,7 @@ for item in questions:
 
 The three counts cover the retrieved documents. The question is always computed in full. Run `python demo.py --mode generate` for full prefill.
 
-Set `draft_device="cpu"` or `draft_device="cuda"` in `FlashMEMConfig` for local selection. To inspect scores before saving KV, call `rag.select(questions[0]["question"])`.
+Set `selector_device="cpu"` or `selector_device="cuda"` in `FlashMEMConfig` for local selection. To inspect scores before saving KV, call `rag.select(questions[0]["question"])`.
 
 After a worker restart or cache eviction, call `rag.save_kv(refresh=True)` to rebuild the cache.
 
@@ -276,47 +276,34 @@ Recomputing 30% of eligible cached tokens cuts P95 TTFT from 7.69 s to 2.42 s at
 
 ## Code Structure
 
+[Agent memory](flashmem/README.md) determines which evidence to read. The [inference engine](serving/README.md) takes those passages in retrieval order and decides which cached token states to recompute.
+
 ```text
-📦 .
-├── 📁 flashmem
-│   ├── __init__.py                # Python API
-│   ├── rag.py                     # FlashMEM, FlashMEMConfig and Answer
-│   ├── retrieval.py               # In-memory BM25 passage ranking
-│   ├── draft.py                   # Local Qwen projections and document cache
-│   ├── cpu_draft.py               # PyTorch token scoring
-│   ├── cuda_draft.py              # Batched Triton scoring and query graphs
-│   └── client.py                  # Native SGLang and OpenAI Completions
-├── 📁 agent
-│   ├── __init__.py                # MemoryStore interface
-│   ├── types.py                   # Sources, memories and evidence
-│   ├── 📁 construction            # MemoryBuilder interface
-│   └── 📁 retrieval               # MemoryRetriever interface
-├── 📁 serving
-│   ├── prepare.sh                 # Prepare the pinned SGLang runtime
-│   ├── serve.sh                   # Launch a single Qwen worker
-│   ├── sglang.patch               # Request handling and scheduling
-│   ├── 📁 sglang
-│   │   ├── 📁 models              # Query-guided token selection
-│   │   ├── 📁 mem_cache           # Document KV storage and loading
-│   │   └── 📁 layers/attention    # Triton scoring kernels
-│   └── 📁 tests                   # CUDA and live server checks
-├── 📁 evaluation
-│   ├── __main__.py                # Evaluate one file or compare runs
-│   ├── metrics.py                 # Token F1 and semantic accuracy
-│   └── export.py                  # Export per-question predictions
-├── 📁 examples
-│   ├── 📁 locomo                  # Dialogue passages, questions and evidence
-│   └── qa.jsonl                   # Three offline evaluation examples
-├── 📁 results
-│   ├── README.md                  # Benchmarks and prediction layout
-│   └── table2.csv                 # Paper scores and token counts
-├── 📁 assets/brand                # FlashMEM icon and light/dark wordmarks
-├── 📁 tests                       # CPU tests for clients and metrics
-├── demo.py                        # Retrieval, KV reuse and Chat Completions
-└── pyproject.toml                 # Installable Python client
+flashmem/
+├── memory.py           # MemoryStore interface for one conversation
+├── types.py            # Sources, memories and evidence
+├── construction/       # MemoryBuilder interface
+├── retrieval/          # MemoryRetriever interface and BM25 baseline
+└── api.py              # FlashMEM passage retrieval and QA
+serving/
+├── selector/           # Selector model and local CPU and CUDA backends
+├── reader.py           # Save KV and answer from ordered passages
+├── client.py           # Native SGLang and OpenAI Completions requests
+├── sglang/             # Worker-side selection, KV cache and attention kernels
+├── sglang.patch        # Integration with the pinned SGLang revision
+├── prepare.sh          # Prepare the runtime
+├── serve.sh            # Launch the worker
+└── tests/              # CUDA and live server checks
+examples/
+├── rag.py              # LoCoMo demo invoked by demo.py
+├── locomo/             # Dialogue passages and questions
+└── qa.jsonl            # Offline evaluation examples
+evaluation/             # Token F1, semantic accuracy and prediction export
+results/                # Benchmark scores and prediction layout
+tests/                  # Offline tests
 ```
 
-Run `python -m unittest discover -s tests -v` for the CPU tests. The GPU checks are described in `serving/README.md`.
+Run `python -m unittest discover -s tests -v` for the offline tests. See [verification](serving/README.md#verification) for dependencies and GPU checks.
 
 ## Citation
 

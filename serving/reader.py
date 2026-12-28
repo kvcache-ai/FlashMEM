@@ -1,13 +1,13 @@
-"""Retrieve documents, save independent KV states, and answer new questions."""
+"""Save document KV states and read passages in the supplied order."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
 
 from .client import Client
-from .retrieval import BM25
 
 
 @dataclass(frozen=True)
@@ -17,20 +17,20 @@ class FlashMEMConfig:
     recompute_rate: float = 0.3
     backend: str = "triton"
     max_tokens: int = 96
-    draft_device: str = "server"
-    draft_model: str = "Qwen/Qwen2.5-0.5B-Instruct"
+    selector_device: str = "server"
+    selector_model: str = "Qwen/Qwen2.5-0.5B-Instruct"
 
     def __post_init__(self):
         if not 0 <= self.recompute_rate <= 1 or self.max_tokens < 1:
             raise ValueError("Use a recompute_rate in [0, 1] and positive max_tokens")
         if self.backend not in ("torch", "triton"):
             raise ValueError("Choose the torch or triton scoring backend")
-        if self.draft_device not in ("server", "cpu", "cuda"):
-            raise ValueError("Choose draft_device='server', 'cpu' or 'cuda'")
-        if self.draft_device == "cuda" and self.backend != "triton":
-            raise ValueError("The CUDA draft uses the Triton backend")
-        if self.draft_device != "server" and not self.draft_model:
-            raise ValueError("Provide a model ID or local path for the local draft")
+        if self.selector_device not in ("server", "cpu", "cuda"):
+            raise ValueError("Choose selector_device='server', 'cpu' or 'cuda'")
+        if self.selector_device == "cuda" and self.backend != "triton":
+            raise ValueError("The CUDA selector uses the Triton backend")
+        if self.selector_device != "server" and not self.selector_model:
+            raise ValueError("Provide a model ID or local path for the local selector")
 
 
 @dataclass(frozen=True)
@@ -45,8 +45,8 @@ class Answer:
         return self.matched_tokens - self.recomputed_tokens
 
 
-class FlashMEM:
-    """One corpus, an optional local draft and a single SGLang reader."""
+class Reader:
+    """One corpus, an optional local selector and a single SGLang reader."""
 
     def __init__(
         self,
@@ -60,8 +60,8 @@ class FlashMEM:
             self.config.server_url,
             openai_client=openai_client,
             model=self.config.model,
-            draft_device=self.config.draft_device,
-            draft_model=self.config.draft_model,
+            selector_device=self.config.selector_device,
+            selector_model=self.config.selector_model,
         )
         if (
             not isinstance(documents, Mapping)
@@ -74,50 +74,27 @@ class FlashMEM:
         ):
             raise ValueError("Provide a mapping of nonempty document names to text")
         # Stable boundaries keep token positions identical across retrieval orders.
-        self._chunks = {name: f"{name}\n{text}\n\n" for name, text in documents.items()}
-        self._index = BM25(self._chunks)
-        self._ids: dict[str, str] = {}
-
-    def retrieve(self, question: str, top_k: int = 2) -> dict[str, str]:
-        """Return the exact reader chunks in local BM25 order. No server is needed."""
-        return {
-            name: self._chunks[name] for name in self._index.search(question, top_k)
-        }
-
-    def select(self, question: str, top_k: int = 2) -> dict:
-        """Rank tokens without saving reader KV. A CPU draft runs locally."""
-        passages = self.retrieve(question, top_k)
-        return self.client.select(
-            list(passages.values()),
-            question,
-            self.config.recompute_rate,
-            self.config.backend,
+        self.chunks = MappingProxyType(
+            {name: f"{name}\n{text}\n\n" for name, text in documents.items()}
         )
+        self._ids: dict[str, str] = {}
 
     def save_kv(
         self, doc_ids: Sequence[str] | None = None, *, refresh: bool = False
     ) -> None:
         """Prepare both caches once per document. Refresh after eviction or restart."""
-        for name in self._chunks if doc_ids is None else doc_ids:
+        for name in self.chunks if doc_ids is None else doc_ids:
             if name in self._ids and not refresh:
                 continue
-            chunk = self._chunks[name]
+            chunk = self.chunks[name]
             self._ids.pop(name, None)
             chunk_id = self.client.prepare(chunk)
             self.client.save_kv(chunk)
             self._ids[name] = chunk_id
 
-    def query(
-        self,
-        question: str,
-        *,
-        top_k: int = 2,
-        doc_ids: Sequence[str] | None = None,
-    ) -> Answer:
-        """Use BM25 or pass document names in the order returned by another retriever."""
-        names = tuple(
-            self._index.search(question, top_k) if doc_ids is None else doc_ids
-        )
+    def read(self, question: str, doc_ids: Sequence[str]) -> Answer:
+        """Select tokens and generate an answer from the ordered document IDs."""
+        names = tuple(doc_ids)
         if not question.strip() or not names or len(set(names)) != len(names):
             raise ValueError("Provide a question and distinct document names")
         missing = [name for name in names if name not in self._ids]
@@ -143,7 +120,7 @@ class FlashMEM:
             raise ValueError("Invalid document lengths or recomputation positions")
 
         result = self.client.read(
-            [self._chunks[name] for name in names],
+            [self.chunks[name] for name in names],
             f"Question: {question}\nAnswer:",
             positions,
             self.config.max_tokens,

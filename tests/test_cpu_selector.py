@@ -1,4 +1,4 @@
-"""Offline CPU draft checks. Tiny local checkpoints keep tests independent of the Hub."""
+"""Offline CPU selector checks. Tiny local checkpoints keep tests independent of the Hub."""
 
 import io
 import json
@@ -15,9 +15,9 @@ from serving.sglang.models.flashmem_selection import stable_positions
 
 @unittest.skipUnless(
     find_spec("torch") and find_spec("transformers"),
-    "Install .[cpu] to test CPU drafts",
+    "Install .[cpu] to test CPU selectors",
 )
-class CPUDraftTests(unittest.TestCase):
+class CPUSelectorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import torch
@@ -58,17 +58,17 @@ class CPUDraftTests(unittest.TestCase):
 
     def rag(self, kind="qwen2"):
         config = FlashMEMConfig(
-            draft_device="cpu",
-            draft_model=str(self.root / kind),
+            selector_device="cpu",
+            selector_model=str(self.root / kind),
             recompute_rate=0.4,
         )
         return FlashMEM({"A": "alpha gamma", "B": "beta"}, config=config)
 
-    def reference(self, draft, passages, question):
+    def reference(self, selector, passages, question):
         """Obtain post-RoPE Q/K from ordinary HF forwards at final position offsets."""
         import torch
 
-        model = draft.model
+        model = selector.model
         module = import_module(type(model).__module__)
         rotate = module.apply_rotary_pos_emb
         rotated = []
@@ -85,7 +85,7 @@ class CPUDraftTests(unittest.TestCase):
             patch.object(module, "apply_rotary_pos_emb", observe),
         ):
             for text in [*passages, question]:
-                ids = draft.encode(text)
+                ids = selector.encode(text)
                 positions = torch.arange(offset, offset + len(ids))[None, :]
                 model(
                     input_ids=torch.tensor([ids]),
@@ -104,18 +104,20 @@ class CPUDraftTests(unittest.TestCase):
                 scores.append(logits.softmax(-1).mean((0, 1)))
             return torch.stack(scores).mean(0)
 
-    @patch("flashmem.client.urlopen", side_effect=AssertionError("unexpected network"))
+    @patch("serving.client.urlopen", side_effect=AssertionError("unexpected network"))
     def test_cpu_only_selection_and_reordered_cache(self, _urlopen):
         import torch
 
         for kind in ("qwen2", "qwen3"):
             with self.subTest(kind=kind):
                 rag = self.rag(kind)
-                draft = rag.client._draft
+                selector = rag.client._local_selector
                 self.assertTrue(
-                    all(p.device.type == "cpu" for p in draft.model.parameters())
+                    all(p.device.type == "cpu" for p in selector.model.parameters())
                 )
-                with patch.object(draft, "_capture", wraps=draft._capture) as capture:
+                with patch.object(
+                    selector, "_capture", wraps=selector._capture
+                ) as capture:
                     first = rag.select("alpha")
                     question = "beta " * 19  # More than one query block.
                     second = rag.select(question)
@@ -132,7 +134,7 @@ class CPUDraftTests(unittest.TestCase):
                 self.assertEqual(second["backend"], "torch")
                 self.assertEqual(second["layers"], [2, 3])
                 reference = self.reference(
-                    draft, rag.retrieve(question).values(), question
+                    selector, rag.retrieve(question).values(), question
                 )
                 torch.testing.assert_close(torch.tensor(second["scores"]), reference)
                 self.assertEqual(
@@ -148,7 +150,7 @@ class CPUDraftTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "context window"):
             client.select(["A B"], "alpha " * 31)
 
-    @patch("flashmem.client.urlopen")
+    @patch("serving.client.urlopen")
     def test_token_mismatch_stops_before_reader_prefill(self, urlopen):
         urlopen.return_value = io.BytesIO(b'{"tokens":[1,3,4]}')
         with self.assertRaisesRegex(ValueError, "token IDs differ"):
@@ -156,7 +158,7 @@ class CPUDraftTests(unittest.TestCase):
         urlopen.assert_called_once()
         self.assertTrue(urlopen.call_args.args[0].full_url.endswith("/v1/tokenize"))
 
-    @patch("flashmem.client.urlopen")
+    @patch("serving.client.urlopen")
     def test_only_reader_uses_sglang(self, urlopen):
         urlopen.side_effect = [
             io.BytesIO(b'{"tokens":[1,3,5]}'),
@@ -193,7 +195,7 @@ class CPUDraftTests(unittest.TestCase):
         )
 
     @unittest.skipUnless(find_spec("openai"), "Install .[openai] to test the SDK")
-    def test_cpu_draft_with_openai_sdk(self):
+    def test_cpu_selector_with_openai_sdk(self):
         import httpx
         from openai import OpenAI
 

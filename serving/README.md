@@ -2,6 +2,8 @@
 
 Two LoCoMo questions retrieve the same conversation passages in different orders. FlashMEM saves each passage independently and corrects the positions of its cached keys when the passage moves in the prompt.
 
+The [selector model](selector/model.py) ranks tokens for KV recomputation. The [reader](reader.py) applies those positions when generating the answer. Selection runs on the SGLang worker by default. A separate local selector can run on [CPU](selector/cpu.py) or [CUDA](selector/cuda.py).
+
 ## Start the server
 
 From the repository root on Linux, use Python 3.12, Git, a CUDA toolchain and a BF16-capable NVIDIA GPU.
@@ -73,7 +75,7 @@ python demo.py --mode reuse --corpus examples/locomo/passages.json --top-k 2 \
     --question "Where does Andrew want to live to give their dog a large, open space to run around?"
 ```
 
-## Qwen3 prefill and local CUDA draft
+## Qwen3 prefill and local CUDA selector
 
 Qwen3 uses Triton for scattered queries and FlashAttention for the contiguous suffix when available. Both use the original token positions. For single-request generation, the final layer writes all new KV before computing the last output row.
 
@@ -83,34 +85,34 @@ Start the reader with enough KV slots for the prompt and generated tokens.
 MODEL=Qwen/Qwen3-8B MAX_TOTAL_TOKENS=21504 bash serving/serve.sh
 ```
 
-Run the CUDA draft in a second terminal.
+Run the CUDA selector in a second terminal.
 
 ```bash
-python demo.py --mode reuse --draft-device cuda --rate 0.30
+python demo.py --mode reuse --selector-device cuda --rate 0.30
 ```
 
-Both local drafts score the last half of the model. The CUDA draft batches four layers at a time and reuses graphs for queries of 4 to 48 tokens. The native client reuses document token IDs in retrieval order and sends only the question suffix for tokenization.
+Both local selectors score the last half of the model. The CUDA selector batches four layers at a time and reuses graphs for queries of 4 to 48 tokens. The native client reuses document token IDs in retrieval order and sends only the question suffix for tokenization.
 
-## Run the draft on CPU
+## Run the selector on CPU
 
-The CPU draft runs in the client process. To inspect the two LoCoMo questions without starting SGLang, run the following from the repository root.
+The CPU selector runs in the client process. To inspect the two LoCoMo questions without starting SGLang, run the following from the repository root.
 
 ```bash
 python -m pip install -e '.[cpu]'
-python demo.py --mode select --draft-device cpu --rate 0.30
+python demo.py --mode select --selector-device cpu --rate 0.30
 ```
 
-The first run loads `Qwen/Qwen2.5-0.5B-Instruct` from Hugging Face. Pass `--draft-model /path/to/checkpoint` to use local Qwen2, Qwen2.5 or Qwen3 text weights. The draft keeps pre-RoPE keys in CPU memory and reuses them when the passage order changes. The output reports `cache_device`, `cache_entries` and `cache_bytes`.
+The first run loads `Qwen/Qwen2.5-0.5B-Instruct` from Hugging Face. Pass `--selector-model /path/to/checkpoint` to use local Qwen2, Qwen2.5 or Qwen3 text weights. The selector keeps pre-RoPE keys in CPU memory and reuses them when the passage order changes. The output reports `cache_device`, `cache_entries` and `cache_bytes`.
 
 For a Qwen3-8B reader, start the server with `MODEL=Qwen/Qwen3-8B bash serving/serve.sh`. The client supports both the native and OpenAI endpoints.
 
 ```bash
 python -m pip install -e '.[cpu,openai]'
-python demo.py --mode reuse --draft-device cpu
-python demo.py --mode openai --draft-device cpu
+python demo.py --mode reuse --selector-device cpu
+python demo.py --mode openai --selector-device cpu
 ```
 
-`--draft-model` chooses the local draft. `MODEL` in `serve.sh` chooses the reader. During `save_kv()`, the client checks each passage against `/v1/tokenize` and requires identical token IDs before saving reader KV. If IDs differ, select a compatible checkpoint or use `--draft-device server`. CPU scoring always uses PyTorch. The local CUDA draft requires the Triton backend.
+`--selector-model` chooses the local selector. `MODEL` in `serve.sh` chooses the reader. During `save_kv()`, the client checks each passage against `/v1/tokenize` and requires identical token IDs before saving reader KV. If IDs differ, select a compatible checkpoint or use `--selector-device server`. CPU scoring always uses PyTorch. The local CUDA selector requires the Triton backend.
 
 ## Save and reuse from Python
 
@@ -143,16 +145,29 @@ for item in questions:
 
 - `save_kv()` prepares selector keys before rotary position embeddings (RoPE), then saves each passage's reader KV with zero output tokens. Calling it again on the same instance skips saved passages. To cache a subset, pass the names in `doc_ids`.
 - `query()` uses BM25 by default. With an external retriever, pass its ordered document names in `doc_ids`. Keep the passage text and separators fixed, even if the order changes.
-- The draft scores all document tokens together. At rate 0.30, a match of 100 tokens leads to 30 recomputed tokens and 70 reused tokens. The question is always processed in full. Ties favor earlier positions.
+- The selector scores all document tokens together. At rate 0.30, a match of 100 tokens leads to 30 recomputed tokens and 70 reused tokens. The question is always processed in full. Ties favor earlier positions.
 - The client checks the reader's matched token count and recomputation rate against the selector. A missing selector ID or partial reader match can indicate eviction or a restart. Run `rag.save_kv(refresh=True)` on the current worker before retrying. Saving KV does not write a snapshot to disk.
 
-To run just the draft locally, use the same `documents` and `questions` with a CPU configuration. You can call `save_kv()` and `query()` on this instance once the reader is running.
+To run just the selector locally, use the same `documents` and `questions` with a CPU configuration. You can call `save_kv()` and `query()` on this instance once the reader is running.
 
 ```python
-config = FlashMEMConfig(draft_device="cpu", draft_model="Qwen/Qwen2.5-0.5B-Instruct")
+config = FlashMEMConfig(selector_device="cpu", selector_model="Qwen/Qwen2.5-0.5B-Instruct")
 rag = FlashMEM(documents, config=config)
 selected = rag.select(questions[0]["question"])
 print(selected["cache_device"], selected["positions"])
+```
+
+### Use an external retriever
+
+If you already have the document IDs in retrieval order, use `Reader` directly. It does not build a search index. In this example both questions use the same saved passages in different orders.
+
+```python
+from serving import Reader
+
+reader = Reader(documents)
+reader.save_kv(["D5:1-D5:4", "D5:5-D5:8"])
+print(reader.read(questions[0]["question"], ["D5:1-D5:4", "D5:5-D5:8"]))
+print(reader.read(questions[1]["question"], ["D5:5-D5:8", "D5:1-D5:4"]))
 ```
 
 ## OpenAI Python SDK
@@ -251,7 +266,7 @@ python demo.py --mode reuse
 python demo.py --mode openai
 ```
 
-The prefill test uses synthetic tensors on a FlashAttention-capable GPU. It compares dense and scattered queries, shuffled KV slots, final-row output and batched draft scoring with FP32 references.
+The prefill test uses synthetic tensors on a FlashAttention-capable GPU. It compares dense and scattered queries, shuffled KV slots, final-row output and batched selector scoring with FP32 references.
 
 ## Source and license
 

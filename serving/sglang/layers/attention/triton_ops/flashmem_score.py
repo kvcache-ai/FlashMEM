@@ -106,7 +106,7 @@ def _scores(
 
 
 def layer_attention_scores(q, k):
-    """Batch independent draft layers on the third Triton grid dimension."""
+    """Batch independent selector layers on the third Triton grid dimension."""
     layers, m, h, d = q.shape
     n, hk = k.shape[1:3]
     if (

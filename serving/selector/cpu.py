@@ -1,8 +1,8 @@
-"""Score local draft projections on CPU without SGLang."""
+"""Score local selector projections on CPU without SGLang."""
 
 import torch
 
-from .draft import LocalDraft
+from .model import SelectorModel
 
 
 def _attention(q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -22,7 +22,7 @@ def _attention(q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Te
     return scores / rows, entropy / rows
 
 
-class CPUDraft(LocalDraft):
+class CPUSelector(SelectorModel):
     backend = "torch"
     layer_batch_size = 1
 
