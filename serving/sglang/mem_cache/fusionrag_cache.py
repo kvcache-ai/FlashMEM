@@ -5,6 +5,7 @@ from __future__ import annotations
 import bisect
 import hashlib
 import logging
+import os
 import threading
 import time
 from typing import TYPE_CHECKING, List, Optional
@@ -389,22 +390,43 @@ class FusionragCache(RadixCache):
         self.ongoing_load_back[last_hit_node.id] = last_hit_node
         offset = 0
         all_values = []
+        # Transfer both position maps once. Preserve per-node views for eviction.
+        packed_positions = os.environ.get("FLASHMEM_FAST_PREFILL") == "1"
+        if packed_positions:
+            original_positions = torch.tensor(
+                [
+                    i
+                    for n in nodes_to_load
+                    for i in range(
+                        n.cache_prefix_token_len,
+                        n.cache_prefix_token_len + len(n.host_value),
+                    )
+                ],
+                device=device_indices.device,
+                dtype=torch.int64,
+            )
+            current_positions = torch.arange(
+                prefix_cache_ids_len,
+                prefix_cache_ids_len + len(device_indices),
+                device=device_indices.device,
+                dtype=torch.int64,
+            )
         for node in nodes_to_load:
             device_hit_index = device_indices[offset : offset + len(node.host_value)]
             node.values.append(device_hit_index)
-            all_values.append(
-                HitCacheNode(
-                    value=device_hit_index,
-                    current_position=torch.arange(
-                        prefix_cache_ids_len + offset,
-                        prefix_cache_ids_len + offset + len(node.host_value),
-                    ).to(device_hit_index.device),
-                    original_position=torch.arange(
-                        node.cache_prefix_token_len,
-                        node.cache_prefix_token_len + len(node.host_value),
-                    ).to(device_hit_index.device),
-                )
-            )
+            stop = offset + len(node.host_value)
+            if packed_positions:
+                current = current_positions[offset:stop]
+                original = original_positions[offset:stop]
+            else:
+                current = torch.arange(
+                    prefix_cache_ids_len + offset, prefix_cache_ids_len + stop
+                ).to(device_hit_index.device)
+                original = torch.arange(
+                    node.cache_prefix_token_len,
+                    node.cache_prefix_token_len + len(node.host_value),
+                ).to(device_hit_index.device)
+            all_values.append(HitCacheNode(device_hit_index, original, current))
             offset += len(node.host_value)
 
         if self.metrics_collector is not None:
@@ -618,7 +640,9 @@ class FusionragCache(RadixCache):
                     node.host_ref_counter -= 1
             try:
                 for value_idx, value in enumerate(node.values):
-                    if torch.equal(value, value_to_remove):
+                    if value is value_to_remove or torch.equal(
+                        value, value_to_remove
+                    ):
                         del node.values[value_idx]
                         break
             except Exception as E:
