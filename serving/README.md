@@ -28,7 +28,8 @@ python -m sglang.launch_server \
     --host 127.0.0.1 --port 30014 \
     --tp-size 1 --dtype bfloat16 --attention-backend triton --page-size 1 \
     --max-running-requests 1 --max-total-tokens 16000 --schedule-policy fcfs \
-    --chunked-prefill-size -1 --disable-overlap-schedule --disable-cuda-graph \
+    --chunked-prefill-size -1 --disable-overlap-schedule \
+    --cuda-graph-bs 1 --cuda-graph-max-bs 1 \
     --enable-hierarchical-cache --hicache-ratio 2 --hicache-io-backend kernel \
     --hicache-write-policy write_back --disable-hicache-numa-detect
 ```
@@ -72,6 +73,24 @@ python demo.py --mode reuse --corpus examples/locomo/passages.json --top-k 2 \
     --question "Where does Andrew want to live to give their dog a large, open space to run around?"
 ```
 
+## Qwen3 prefill and local CUDA draft
+
+Qwen3 uses Triton for scattered queries and FlashAttention for the contiguous suffix when available. Both use the original token positions. For single-request generation, the final layer writes all new KV before computing the last output row.
+
+Start the reader with enough KV slots for the prompt and generated tokens.
+
+```bash
+MODEL=Qwen/Qwen3-8B MAX_TOTAL_TOKENS=21504 bash serving/serve.sh
+```
+
+Run the CUDA draft in a second terminal.
+
+```bash
+python demo.py --mode reuse --draft-device cuda --rate 0.30
+```
+
+Both local drafts score the last half of the model. The CUDA draft batches four layers at a time and reuses graphs for queries of 4 to 48 tokens. The native client reuses document token IDs in retrieval order and sends only the question suffix for tokenization.
+
 ## Run the draft on CPU
 
 The CPU draft runs in the client process. To inspect the two LoCoMo questions without starting SGLang, run the following from the repository root.
@@ -91,7 +110,7 @@ python demo.py --mode reuse --draft-device cpu
 python demo.py --mode openai --draft-device cpu
 ```
 
-`--draft-model` chooses the local draft. `MODEL` in `serve.sh` chooses the reader. During `save_kv()`, the client checks each passage against `/v1/tokenize` and requires identical token IDs before saving reader KV. If IDs differ, select a compatible checkpoint or use `--draft-device server`. The `--backend` flag controls server scoring only. CPU scoring always uses PyTorch.
+`--draft-model` chooses the local draft. `MODEL` in `serve.sh` chooses the reader. During `save_kv()`, the client checks each passage against `/v1/tokenize` and requires identical token IDs before saving reader KV. If IDs differ, select a compatible checkpoint or use `--draft-device server`. CPU scoring always uses PyTorch. The local CUDA draft requires the Triton backend.
 
 ## Save and reuse from Python
 
@@ -224,12 +243,15 @@ With `.[cpu,openai]` installed, run `python -m unittest discover -s tests`. The 
 Use a dedicated server for the service test because it clears that worker's selector cache. The kernel and RoPE tests require CUDA. The two demo runs check the native and OpenAI-compatible KV paths.
 
 ```bash
+python serving/tests/test_flashmem_prefill.py
 python serving/tests/test_flashmem_selection_kernel.py
 python serving/tests/test_flashmem_selection_rope.py
 python serving/tests/test_flashmem_selection_service.py --url http://127.0.0.1:30014
 python demo.py --mode reuse
 python demo.py --mode openai
 ```
+
+The prefill test uses synthetic tensors on a FlashAttention-capable GPU. It compares dense and scattered queries, shuffled KV slots, final-row output and batched draft scoring with FP32 references.
 
 ## Source and license
 

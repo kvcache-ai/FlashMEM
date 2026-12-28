@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from functools import cached_property
+from typing import Dict
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -17,17 +18,29 @@ class Client:
         *,
         openai_client=None,
         model: str = "flashmem",
-        cpu_draft_model: str | None = None,
+        draft_device: str = "server",
+        draft_model: str | None = None,
     ):
         self.endpoint = url.rstrip("/") + "/generate"
         self.tokenize_endpoint = url.rstrip("/") + "/v1/tokenize"
         self.openai = openai_client
         self.model = model
-        self.cpu_draft_model = cpu_draft_model
+        self.draft_device = draft_device
+        self.draft_model = draft_model
+        self._reader_ids: dict[str, list[int]] = {}
 
     @cached_property
     def _draft(self):
-        if self.cpu_draft_model is None:
+        if self.draft_device == "cuda":
+            try:
+                from .cuda_draft import CUDADraft
+
+                return CUDADraft(self.draft_model)
+            except ImportError as error:
+                raise ValueError(
+                    "Install the prepared SGLang runtime for the CUDA draft"
+                ) from error
+        if self.draft_device == "server":
             return None
         try:
             from .cpu_draft import CPUDraft
@@ -35,9 +48,11 @@ class Client:
             raise ValueError(
                 "Install CPU draft support with python -m pip install -e '.[cpu]'"
             ) from error
-        return CPUDraft(self.cpu_draft_model)
+        return CPUDraft(self.draft_model)
 
-    def generate(self, text: str, max_new_tokens: int = 32, **params) -> dict:
+    def generate(
+        self, text: str | list[int], max_new_tokens: int = 32, **params
+    ) -> dict:
         if self.openai is not None:
             completion = self.openai.completions.create(
                 model=self.model,
@@ -56,7 +71,7 @@ class Client:
             }
 
         payload = {
-            "text": text,
+            "text" if isinstance(text, str) else "input_ids": text,
             "stream": False,
             "sampling_params": {"temperature": 0, "max_new_tokens": max_new_tokens},
         }
@@ -123,19 +138,26 @@ class Client:
             return_token_ids=False,
         )
 
+    def _tokenize(self, text: str) -> list[int]:
+        payload = {"model": self.model, "prompt": text, "add_special_tokens": True}
+        if self.openai is None:
+            result = self._post(self.tokenize_endpoint, payload)
+        else:
+            result = self.openai.post(
+                "/tokenize", cast_to=Dict[str, object], body=payload
+            )
+        tokens = result.get("tokens")
+        if not tokens:
+            raise ValueError("Reader returned no token IDs")
+        return tokens
+
     def save_kv(self, chunk: str) -> None:
         """Prefill one independent reader chunk without decoding an answer."""
         if self._draft is not None:
-            payload = {"model": self.model, "prompt": chunk, "add_special_tokens": True}
-            if self.openai is None:
-                result = self._post(self.tokenize_endpoint, payload)
-            else:
-                result = self.openai.post(
-                    "/tokenize", cast_to=dict[str, object], body=payload
-                )
-            if result.get("tokens") != self._draft.encode(chunk):
+            tokens = self._tokenize(chunk)
+            if tokens != self._draft.encode(chunk):
                 raise ValueError(
-                    "CPU draft and reader token IDs differ. Use a draft with the "
+                    "Local draft and reader token IDs differ. Use a draft with the "
                     "reader's tokenizer or choose draft_device='server'."
                 )
         self.generate(
@@ -147,13 +169,23 @@ class Client:
             prefix_prompt_list=[],
         )
 
+        if self._draft is not None and self.openai is None:
+            self._reader_ids[chunk] = tokens
+
     def read(
         self, chunks: list[str], query: str, positions: list[int], max_tokens: int = 32
     ) -> dict:
         """Read already saved chunks. Tokenize each as it was prepared."""
         prefix = "".join(chunks)
+        if chunks and all(chunk in self._reader_ids for chunk in chunks):
+            # Reuse the verified reader IDs, in retrieval order. Let the reader
+            # tokenize the short suffix even when the draft vocabulary differs.
+            prompt = [token for chunk in chunks for token in self._reader_ids[chunk]]
+            prompt.extend(self._tokenize(query))
+        else:
+            prompt = prefix + query
         return self.generate(
-            prefix + query,
+            prompt,
             max_tokens,
             save_cache=False,
             rope=True,

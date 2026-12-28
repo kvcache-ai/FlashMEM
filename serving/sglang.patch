@@ -177,7 +177,7 @@ index fd61942..0970925 100644
              choices.append(choice_data)
 
 diff --git a/python/sglang/srt/layers/attention/triton_backend.py b/python/sglang/srt/layers/attention/triton_backend.py
-index 657777d..4e1d426 100644
+index 657777d..c853be5 100644
 --- a/python/sglang/srt/layers/attention/triton_backend.py
 +++ b/python/sglang/srt/layers/attention/triton_backend.py
 @@ -6,7 +6,6 @@ from typing import TYPE_CHECKING, List, Optional
@@ -276,7 +276,20 @@ index 657777d..4e1d426 100644
          )
 
      def init_forward_metadata_replay_cuda_graph(
-@@ -830,13 +842,7 @@ class TritonAttnBackend(AttentionBackend):
+@@ -805,12 +817,6 @@ class TritonAttnBackend(AttentionBackend):
+         save_kv_cache=True,
+         sinks=None,
+     ):
+-        # TODO: reuse the buffer across layers
+-        if layer.qk_head_dim != layer.v_head_dim:
+-            o = q.new_empty((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
+-        else:
+-            o = torch.empty_like(q)
+-
+         # Save KV cache first (must do this before unified kernel)
+         if save_kv_cache:
+             forward_batch.token_to_kv_pool.set_kv_buffer(
+@@ -830,13 +836,7 @@ class TritonAttnBackend(AttentionBackend):
          ):
              causal = False
 
@@ -291,7 +304,44 @@ index 657777d..4e1d426 100644
          if layer.sliding_window_size is not None and layer.sliding_window_size > -1:
              sliding_window_size = (
                  layer.sliding_window_size
-@@ -854,6 +860,7 @@ class TritonAttnBackend(AttentionBackend):
+@@ -850,14 +850,48 @@ class TritonAttnBackend(AttentionBackend):
+             kv_indices = self.forward_metadata.kv_indices
+             window_kv_offsets = None
+
++        qo_indptr = self.forward_metadata.qo_indptr
++        plan = forward_batch.flashmem_plan
++        suffix = None
++        if (
++            plan is not None
++            and causal
++            and sliding_window_size < 0
++            and self.forward_metadata.custom_mask is None
++            and not logits_soft_cap
++            and sinks is None
++            and layer.xai_temperature_len < 0
++        ):
++            from sglang.srt.layers.attention.triton_ops.flashmem_prefill import (
++                flash_suffix,
++            )
++
++            suffix = flash_suffix(plan, layer, q, k, v)
++            if suffix is not None and (
++                not plan.split or layer.layer_id == plan.final_layer
++            ):
++                return suffix
++
++        # TODO: reuse the buffer across layers
++        if layer.qk_head_dim != layer.v_head_dim:
++            o = q.new_empty((q.shape[0], layer.tp_q_head_num * layer.v_head_dim))
++        else:
++            o = torch.empty_like(q)
++
++        if suffix is not None:
++            o[plan.split:] = suffix
++            q = q[:plan.split]
++            qo_indptr = plan.scattered_indptr(qo_indptr)
++
+         self.extend_attention_fwd(
              q.view(-1, layer.tp_q_head_num, layer.qk_head_dim),
              k.contiguous(),
              v.contiguous(),
@@ -299,7 +349,12 @@ index 657777d..4e1d426 100644
              o.view(-1, layer.tp_q_head_num, layer.v_head_dim),
              forward_batch.token_to_kv_pool.get_key_buffer(layer.layer_id),
              forward_batch.token_to_kv_pool.get_value_buffer(layer.layer_id),
-@@ -870,6 +877,7 @@ class TritonAttnBackend(AttentionBackend):
+-            self.forward_metadata.qo_indptr,
++            qo_indptr,
+             kv_indptr,
+             kv_indices,
+             self.forward_metadata.custom_mask,
+@@ -870,6 +904,7 @@ class TritonAttnBackend(AttentionBackend):
              sinks=sinks,
              window_kv_offsets=window_kv_offsets,
              xai_temperature_len=layer.xai_temperature_len,
@@ -837,7 +892,7 @@ index 1252f9a..c2e2678 100644
 
  @dataclass
 diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
-index 5576cd5..3421193 100644
+index 5576cd5..077968d 100644
 --- a/python/sglang/srt/managers/schedule_batch.py
 +++ b/python/sglang/srt/managers/schedule_batch.py
 @@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Tuple, Union
@@ -1003,7 +1058,7 @@ index 5576cd5..3421193 100644
          if self.is_dllm():
              self._init_fill_ids_for_dllm()
              self.determine_dllm_phase()
-@@ -870,28 +951,154 @@ class Req(ReqDllmMixin):
+@@ -870,28 +951,164 @@ class Req(ReqDllmMixin):
          max_prefix_len = max(max_prefix_len, 0)
          token_ids = self.fill_ids[:max_prefix_len]
 
@@ -1083,7 +1138,7 @@ index 5576cd5..3421193 100644
 +                    req=self if tree_cache_fusionrag.supports_mamba() else None,
 +                    cow_mamba=tree_cache_fusionrag.supports_mamba(),
 +                ),
-             )
++            )
 +            self.hit_chunk_nodes = match_result.all_hit_chunk_nodes
 +            self.host_hit_length = match_result.host_hit_length
 +            self.prefix_indices = match_result.device_indices
@@ -1107,7 +1162,7 @@ index 5576cd5..3421193 100644
 +                    req=self if tree_cache_hicache.supports_mamba() else None,
 +                    cow_mamba=tree_cache_hicache.supports_mamba(),
 +                ),
-+            )
+             )
 +
              (
 -                self.prefix_indices,
@@ -1128,8 +1183,7 @@ index 5576cd5..3421193 100644
 +                match_result_prefix.last_host_node,
 +                match_result_prefix.host_hit_length,
 +                match_result_prefix.mamba_branching_seqlen,
-             )
--            self.cache_protected_len = len(self.prefix_indices)
++            )
 +            fusionrag_logger.debug(
 +                "HiCache prefix tokens=%d host hits=%d",
 +                len(self.prefix_indices_hicache),
@@ -1138,6 +1192,15 @@ index 5576cd5..3421193 100644
 +            self.cache_protected_len = len(self.prefix_indices_hicache)
 +
 +            time_start = time.time()
++            documents = None
++            if (
++                not self.cache_is_preprocess_list
++                and not self.is_kv_gen
++                and not self.use_preprocess_cache
++                and self.prefix_prompt_list
++                and "".join(self.prefix_prompt_list) == self.prefix_prompt
++            ):
++                documents = self.prefix_prompt_list
 +            match_result_fusionrag = tree_cache_fusionrag.match_prefix(
 +                MatchPrefixParams(
 +                    key=RadixKey(token_ids=token_ids,
@@ -1148,6 +1211,7 @@ index 5576cd5..3421193 100644
 +                                 is_preprocess_kv_gen=self.save_preprocess_cache,
 +                                 use_preprocess_kv_cache=self.use_preprocess_cache,
 +                                 prefix_prompt_ids_list=self.prefix_prompt_ids_list,
++                                 prefix_prompt_list=documents,
 +                                 preprocess_cache_key=self.preprocess_cache_key,
 +                                 preprocess_cache_key_list=self.preprocess_cache_key_list,
 +                                 cache_is_preprocess_list=self.cache_is_preprocess_list
@@ -1159,7 +1223,8 @@ index 5576cd5..3421193 100644
 +            fusionrag_logger.debug(
 +                "Chunk cache prefix matching took %.6f s",
 +                time.time() - time_start,
-+            )
+             )
+-            self.cache_protected_len = len(self.prefix_indices)
 +
 +            self.hit_chunk_nodes = match_result_fusionrag.all_hit_chunk_nodes
 +            self.host_hit_length_fusionrag = match_result_fusionrag.host_hit_length
@@ -1172,7 +1237,7 @@ index 5576cd5..3421193 100644
 
          if (
              self.is_retracted
-@@ -1178,7 +1385,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -1178,7 +1395,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
      reqs: List[Req]
      req_to_token_pool: ReqToTokenPool = None
      token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator = None
@@ -1182,7 +1247,7 @@ index 5576cd5..3421193 100644
      is_hybrid_swa: bool = False
 
      # Batch configs
-@@ -1287,7 +1495,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -1287,7 +1505,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
      is_prefill_only: bool = False
 
      # hicache pointer for synchronizing data loading from CPU to GPU
@@ -1191,7 +1256,7 @@ index 5576cd5..3421193 100644
 
      # Diffusion LLM
      dllm_config: Optional[DllmConfig] = None
-@@ -1302,7 +1510,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -1302,7 +1520,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
          reqs: List[Req],
          req_to_token_pool: ReqToTokenPool,
          token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
@@ -1201,7 +1266,7 @@ index 5576cd5..3421193 100644
          model_config: ModelConfig,
          enable_overlap: bool,
          spec_algorithm: SpeculativeAlgorithm,
-@@ -1319,7 +1528,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -1319,7 +1538,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
              reqs=reqs,
              req_to_token_pool=req_to_token_pool,
              token_to_kv_pool_allocator=token_to_kv_pool_allocator,
@@ -1211,7 +1276,7 @@ index 5576cd5..3421193 100644
              is_hybrid_swa=is_hybrid_swa,
              model_config=model_config,
              enable_overlap=enable_overlap,
-@@ -1427,8 +1637,29 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -1427,8 +1647,29 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
          # Init tensors
          reqs = self.reqs
@@ -1243,7 +1308,7 @@ index 5576cd5..3421193 100644
          seq_lens = [len(r.fill_ids) for r in reqs]
          orig_seq_lens = [max(len(r.fill_ids), len(r.origin_input_ids)) for r in reqs]
          prefix_lens = [len(r.prefix_indices) for r in reqs]
-@@ -1473,7 +1704,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -1473,7 +1714,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
          # Allocate memory
          out_cache_loc, req_pool_indices_tensor, req_pool_indices = alloc_for_extend(
@@ -1252,7 +1317,7 @@ index 5576cd5..3421193 100644
          )
 
          # Set fields
-@@ -1584,6 +1815,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -1584,6 +1825,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                      )
                  )
 
@@ -1264,7 +1329,7 @@ index 5576cd5..3421193 100644
          if self.return_logprob:
              extend_input_logprob_token_ids = torch.tensor(
                  extend_input_logprob_token_ids
-@@ -1805,7 +2041,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -1805,7 +2051,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
      def check_decode_mem(self, selected_indices: Optional[List[int]] = None):
          num_tokens = self.new_tokens_required_next_decode(selected_indices)
@@ -1273,7 +1338,7 @@ index 5576cd5..3421193 100644
          return self.token_to_kv_pool_allocator.available_size() >= num_tokens
 
      def retract_all(self, server_args: ServerArgs):
-@@ -1884,10 +2120,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -1884,10 +2130,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                  self.req_to_token_pool, self.token_to_kv_pool_allocator
              )
          # TODO (csy): for preempted requests, we may want to insert into the tree
@@ -1286,7 +1351,7 @@ index 5576cd5..3421193 100644
 
          req.reset_for_retract()
 
-@@ -2238,14 +2474,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -2238,14 +2484,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
          )
 
      def maybe_evict_swa(self):
@@ -1304,7 +1369,7 @@ index 5576cd5..3421193 100644
              ):
                  return
 
-@@ -2256,7 +2492,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -2256,7 +2502,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                      # 2. Evict swa every window_size tokens to reduce the overhead.
                      if req.decode_batch_idx % sliding_window_size == 1:
                          self._evict_swa(req, req.seqlen - 1)
@@ -1313,7 +1378,7 @@ index 5576cd5..3421193 100644
                      pre_len = self.prefix_lens[idx]
                      if self.enable_overlap:
                          # In chunked prefill case, when the second extend batch is scheduling, the first extend batch is still running, so we cannot evict swa tokens
-@@ -2273,12 +2509,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -2273,12 +2519,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                          self._evict_swa(req, pre_len)
 
      def _evict_swa(self, req: Req, pre_len: int):
@@ -1329,7 +1394,7 @@ index 5576cd5..3421193 100644
          ), "cache_protected_len must be page aligned"
          req.swa_evicted_seqlen = max(req.swa_evicted_seqlen, req.cache_protected_len)
 
-@@ -2286,10 +2522,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+@@ -2286,10 +2532,10 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
              req.swa_evicted_seqlen, pre_len - sliding_window_size
          )
 
@@ -1343,7 +1408,7 @@ index 5576cd5..3421193 100644
 
          if new_swa_evicted_seqlen > req.swa_evicted_seqlen:
              free_slots = self.req_to_token_pool.req_to_token[
-@@ -2372,7 +2608,7 @@ class ModelWorkerBatch:
+@@ -2372,7 +2618,7 @@ class ModelWorkerBatch:
 
      # If set, the output of the batch contains the hidden states of the run.
      capture_hidden_mode: CaptureHiddenMode = None
@@ -3127,14 +3192,23 @@ index 42b1697..5c36d3a 100644
              InsertParams(
                  key=radix_key,
 diff --git a/python/sglang/srt/model_executor/forward_batch_info.py b/python/sglang/srt/model_executor/forward_batch_info.py
-index 0e84ec8..58a1c6d 100644
+index 0e84ec8..1dce6c0 100644
 --- a/python/sglang/srt/model_executor/forward_batch_info.py
 +++ b/python/sglang/srt/model_executor/forward_batch_info.py
-@@ -277,12 +277,14 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+@@ -60,6 +60,7 @@ from sglang.srt.utils import get_compiler_backend, is_hip, is_npu, support_trito
+ from sglang.srt.utils.common import ceil_align
+
+ if TYPE_CHECKING:
++    from sglang.srt.models.flashmem_prefill import PrefillPlan
+     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+     from sglang.srt.managers.schedule_batch import ModelWorkerBatch, MultimodalInputs
+@@ -277,12 +278,15 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
 
      # Position information
      positions: torch.Tensor = None
 +    rope_fixed = False
++    flashmem_plan: Optional[PrefillPlan] = None
 
      # For extend
      extend_num_tokens: Optional[int] = None
@@ -3145,7 +3219,7 @@ index 0e84ec8..58a1c6d 100644
      extend_prefix_lens_cpu: Optional[List[int]] = None
      extend_seq_lens_cpu: Optional[List[int]] = None
      extend_logprob_start_lens_cpu: Optional[List[int]] = None
-@@ -373,6 +375,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+@@ -373,6 +377,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
      # For hidden states before normal
      return_hidden_states_before_norm: bool = False
 
@@ -3156,7 +3230,7 @@ index 0e84ec8..58a1c6d 100644
      # For dumper: request IDs for cross-step sequence tracking
      rids: Optional[List[str]] = None
 
-@@ -420,6 +426,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+@@ -420,6 +428,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
              tbo_split_seq_index=batch.tbo_split_seq_index,
              dimensions=batch.dimensions,
              return_hidden_states_before_norm=batch.return_hidden_states_before_norm,
@@ -3164,7 +3238,7 @@ index 0e84ec8..58a1c6d 100644
              rids=[req.rid for req in batch.reqs],
          )
          device = model_runner.device
-@@ -490,6 +497,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+@@ -490,6 +499,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
          else:
              assert isinstance(batch.extend_seq_lens, list)
              assert isinstance(batch.extend_prefix_lens, list)
@@ -3172,7 +3246,7 @@ index 0e84ec8..58a1c6d 100644
              ret.extend_seq_lens = torch.tensor(
                  batch.extend_seq_lens, dtype=torch.int32
              ).to(device, non_blocking=True)
-@@ -497,11 +505,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
+@@ -497,11 +507,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                  batch.extend_prefix_lens, dtype=torch.int32
              ).to(device, non_blocking=True)
              ret.extend_num_tokens = batch.extend_num_tokens
@@ -3186,7 +3260,7 @@ index 0e84ec8..58a1c6d 100644
              )
              if ret.positions is None:
                  ret.positions = positions
-@@ -1023,6 +1030,25 @@ def compute_position(
+@@ -1023,6 +1032,25 @@ def compute_position(
          )
      return positions, extend_start_loc
 
@@ -3925,14 +3999,15 @@ index a3cfde4..0fbd891 100644
 +
 +    return k_correct.view(seq_len, num_heads_k, head_dim).to(k_wrong.dtype).contiguous()
 diff --git a/python/sglang/srt/models/qwen3.py b/python/sglang/srt/models/qwen3.py
-index b056317..693b408 100644
+index b056317..8000c51 100644
 --- a/python/sglang/srt/models/qwen3.py
 +++ b/python/sglang/srt/models/qwen3.py
-@@ -3,8 +3,10 @@ import logging
+@@ -3,8 +3,11 @@ import logging
  from typing import Any, Dict, Iterable, List, Optional, Tuple
 
  import torch
-+from sglang.srt.models import flashmem_selection, fusionrag_selection
++from sglang.srt.compilation.piecewise_context_manager import get_forward_context
++from sglang.srt.models import flashmem_prefill, flashmem_selection, fusionrag_selection
  from torch import nn
 -
 +import triton
@@ -3940,7 +4015,15 @@ index b056317..693b408 100644
  from sglang.srt.distributed import (
      get_pp_group,
      get_tensor_model_parallel_rank,
-@@ -21,7 +23,7 @@ from sglang.srt.layers.radix_attention import RadixAttention
+@@ -14,14 +17,14 @@ from sglang.srt.layers.communicator import LayerCommunicator, LayerScatterModes
+ from sglang.srt.layers.dp_attention import get_attention_tp_rank, get_attention_tp_size
+ from sglang.srt.layers.layernorm import RMSNorm
+ from sglang.srt.layers.linear import QKVParallelLinear, RowParallelLinear
+-from sglang.srt.layers.logits_processor import LogitsProcessor
++from sglang.srt.layers.logits_processor import LogitsMetadata, LogitsProcessor
+ from sglang.srt.layers.pooler import Pooler, PoolingType
+ from sglang.srt.layers.quantization.base_config import QuantizationConfig
+ from sglang.srt.layers.radix_attention import RadixAttention
  from sglang.srt.layers.rotary_embedding import get_rope
  from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
  from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
@@ -3949,14 +4032,6 @@ index b056317..693b408 100644
  from sglang.srt.model_loader.weight_utils import (
      default_weight_loader,
      maybe_remap_kv_scale_name,
-@@ -35,6 +37,7 @@ from sglang.srt.utils import add_prefix, is_cuda, is_npu
- Qwen3Config = None
-
- logger = logging.getLogger(__name__)
-+fusionrag_logger = logging.getLogger("sglang.fusionrag")
- _is_cuda = is_cuda()
- _is_npu = is_npu()
-
 @@ -138,7 +141,7 @@ class Qwen3Attention(nn.Module):
          )
          self.alt_stream = alt_stream
@@ -3987,45 +4062,68 @@ index b056317..693b408 100644
              )
          else:
              q, k, v = self.forward_prepare_npu(
-@@ -197,7 +206,32 @@ class Qwen3Attention(nn.Module):
+@@ -197,10 +206,37 @@ class Qwen3Attention(nn.Module):
              q = q.to(torch.bfloat16)
              k = k.to(torch.bfloat16)
 
 -        attn_output = self.attn(q, k, v, forward_batch)
-+        def has_duplicates(tensor):
-+            # Compare the flattened size with the number of unique elements.
-+            return tensor.numel() != torch.unique(tensor).numel()
-+
-+        save_kv_cache = True
-+        if forward_batch.forward_mode == ForwardMode.EXTEND:
-+            save_kv_cache = False
++        save_kv_cache = forward_batch.forward_mode != ForwardMode.EXTEND
++        if not save_kv_cache:
++            plan = forward_batch.flashmem_plan
++            if plan is not None and plan.rope is not None:
++                self.correct_cached_rope(forward_batch, plan.rope)
++            # Write every fresh key and value before reducing the query rows.
 +            forward_batch.token_to_kv_pool.set_kv_buffer(
 +                layer=self.attn,
 +                loc=forward_batch.out_cache_loc,
 +                cache_k=k,
 +                cache_v=v,
 +            )
-+            kv_indices = forward_batch.fetch_mha_one_shot_kv_indices()
-+            k_, v_ = forward_batch.token_to_kv_pool.get_kv_buffer(self.attn.layer_id)
-+            k_ = k_[kv_indices]
-+            v_ = v_[kv_indices]
-+            k = k_.flatten(start_dim=-2).contiguous()
-+            v = v_.flatten(start_dim=-2).contiguous()
-+            if self.attn.layer_id == 0:
-+                fusionrag_logger.debug("Qwen3 extend K shape=%s Q shape=%s", k.shape, q.shape)
-+                if has_duplicates(kv_indices):
-+                    fusionrag_logger.debug("Qwen3 extend KV indices contain duplicates")
-+
++            k, v = flashmem_prefill.ordered_kv(forward_batch, self.attn.layer_id, k, v)
 +
 +        attn_output = self.attn(q, k, v, forward_batch, save_kv_cache=save_kv_cache)
          output, _ = self.o_proj(attn_output)
          return output
 
-@@ -403,6 +437,11 @@ class Qwen3ForCausalLM(nn.Module):
++    def correct_cached_rope(self, batch, positions):
++        # The pool waits for this layer's transfer before exposing its keys.
++        keys, _ = batch.token_to_kv_pool.get_kv_buffer(self.attn.layer_id)
++        indices, original, current = positions
++        correct_rope_chunks_neox_triton(
++            kv_buffer=keys,
++            rotary_cache=self.rotary_emb.cos_sin_cache,
++            device_indices=indices,
++            wrong_positions=original,
++            correct_positions=current,
++            rope_dim=self.head_dim,
++        )
++
+
+ class Qwen3DecoderLayer(nn.Module):
+     def __init__(
+@@ -292,6 +328,9 @@ class Qwen3DecoderLayer(nn.Module):
+                 forward_batch=forward_batch,
+             )
+
++        if forward_batch.flashmem_plan is not None and len(hidden_states) == 1:
++            residual = residual[-1:]
++
+         # Fully Connected
+         hidden_states, residual = self.layer_communicator.prepare_mlp(
+             hidden_states,
+@@ -403,6 +442,19 @@ class Qwen3ForCausalLM(nn.Module):
          get_embedding: bool = False,
          pp_proxy_tensors: Optional[PPProxyTensors] = None,
      ) -> torch.Tensor:
 +        fusionrag_selection.begin(self, forward_batch)
++        if (
++            forward_batch.forward_mode == ForwardMode.EXTEND
++            and not get_embedding
++            and input_embeds is None
++            and get_forward_context() is None
++            and get_global_server_args().rl_on_policy_target is None
++        ):
++            forward_batch.flashmem_plan = flashmem_prefill.make_plan(self, forward_batch)
 +        fusionrag_selection.mark_rope_timing(forward_batch, start=True)
 +        self.correct_cached_rope(forward_batch)
 +        fusionrag_selection.mark_rope_timing(forward_batch, start=False)
@@ -4033,16 +4131,34 @@ index b056317..693b408 100644
          hidden_states = self.model(
              input_ids,
              positions,
-@@ -411,6 +450,8 @@ class Qwen3ForCausalLM(nn.Module):
+@@ -411,6 +463,17 @@ class Qwen3ForCausalLM(nn.Module):
              pp_proxy_tensors=pp_proxy_tensors,
          )
 
++        logits_metadata = forward_batch
++        if forward_batch.flashmem_plan is not None:
++            forward_batch.flashmem_plan = None
++            if len(hidden_states) < len(positions):
++                # Only logits consume the reduced output. Decode retains all KV slots.
++                logits_metadata = LogitsMetadata.from_forward_batch(forward_batch)
++                logits_metadata.extend_all_compute_lens = torch.ones_like(
++                    logits_metadata.extend_all_compute_lens
++                )
 +        fusionrag_selection.finish(self, forward_batch)
 +        flashmem_selection.finish(self, forward_batch)
          aux_hidden_states = None
          if self.capture_aux_hidden_states:
              hidden_states, aux_hidden_states = hidden_states
-@@ -584,4 +625,291 @@ class Qwen3ForCausalLM(nn.Module):
+@@ -421,7 +484,7 @@ class Qwen3ForCausalLM(nn.Module):
+                     input_ids,
+                     hidden_states,
+                     self.lm_head,
+-                    forward_batch,
++                    logits_metadata,
+                     aux_hidden_states,
+                 )
+             else:
+@@ -584,4 +647,253 @@ class Qwen3ForCausalLM(nn.Module):
              self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
 
@@ -4080,26 +4196,9 @@ index b056317..693b408 100644
 +            forward_batch.rope_fixed = True
 +            return
 +
-+        # Use the device that holds the KV cache.
-+        first_kv, _ = forward_batch.token_to_kv_pool.get_kv_buffer(
-+            self.model.start_layer
-+        )
-+        device = first_kv.device
-+
-+        device_indices = torch.cat([
-+            torch.as_tensor(x, device=device, dtype=torch.int64).reshape(-1)
-+            for x in all_device_indices
-+        ]).contiguous()
-+
-+        wrong_positions = torch.cat([
-+            torch.as_tensor(x, device=device, dtype=torch.int32).reshape(-1)
-+            for x in all_wrong_positions
-+        ]).contiguous()
-+
-+        correct_positions = torch.cat([
-+            torch.as_tensor(x, device=device, dtype=torch.int32).reshape(-1)
-+            for x in all_correct_positions
-+        ]).contiguous()
++        device_indices = torch.cat(all_device_indices)
++        wrong_positions = torch.cat(all_wrong_positions).int()
++        correct_positions = torch.cat(all_correct_positions).int()
 +
 +        assert (
 +            device_indices.numel()
@@ -4113,38 +4212,17 @@ index b056317..693b408 100644
 +            == device_indices.numel()
 +        ), "Duplicate KV cache indices detected!"
 +
-+        # Launch a Triton kernel for each layer.
-+        for layer_id in range(self.model.start_layer, self.model.end_layer):
-+            layer = self.model.layers[layer_id]
-+
-+            k_buffer, _ = (
-+                forward_batch.token_to_kv_pool.get_kv_buffer(layer_id)
-+            )
-+
-+            rotary_cache = layer.self_attn.rotary_emb.cos_sin_cache
-+
-+            rope_dim = layer.self_attn.head_dim
-+
-+            assert k_buffer.shape[-1] == rope_dim
-+
-+            correct_rope_chunks_neox_triton(
-+                kv_buffer=k_buffer,
-+                rotary_cache=rotary_cache,
-+                device_indices=device_indices,
-+                wrong_positions=wrong_positions,
-+                correct_positions=correct_positions,
-+                rope_dim=rope_dim,
-+            )
-+
-+        # Mark RoPE correction complete for all layers.
++        positions = device_indices, wrong_positions, correct_positions
++        # Claim the correction here so the inherited Qwen2 model skips it.
 +        forward_batch.rope_fixed = True
++        if forward_batch.flashmem_plan is not None:
++            forward_batch.flashmem_plan.rope = positions
++            return
 +
-+        fusionrag_logger.debug(
-+            "Qwen3 RoPE corrected chunks=%d tokens=%d layers=%d",
-+            len(all_device_indices),
-+            device_indices.numel(),
-+            self.model.end_layer - self.model.start_layer,
-+        )
++        # Selector timings include RoPE correction before the query forward.
++        for layer_id in range(self.model.start_layer, self.model.end_layer):
++            attention = self.model.layers[layer_id].self_attn
++            attention.correct_cached_rope(forward_batch, positions)
 +
 +
 +@triton.jit

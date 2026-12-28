@@ -25,10 +25,12 @@ class FlashMEMConfig:
             raise ValueError("Use a recompute_rate in [0, 1] and positive max_tokens")
         if self.backend not in ("torch", "triton"):
             raise ValueError("Choose the torch or triton scoring backend")
-        if self.draft_device not in ("server", "cpu"):
-            raise ValueError("Choose draft_device='server' or 'cpu'")
-        if self.draft_device == "cpu" and not self.draft_model:
-            raise ValueError("Provide a model ID or local path for the CPU draft")
+        if self.draft_device not in ("server", "cpu", "cuda"):
+            raise ValueError("Choose draft_device='server', 'cpu' or 'cuda'")
+        if self.draft_device == "cuda" and self.backend != "triton":
+            raise ValueError("The CUDA draft uses the Triton backend")
+        if self.draft_device != "server" and not self.draft_model:
+            raise ValueError("Provide a model ID or local path for the local draft")
 
 
 @dataclass(frozen=True)
@@ -58,9 +60,8 @@ class FlashMEM:
             self.config.server_url,
             openai_client=openai_client,
             model=self.config.model,
-            cpu_draft_model=self.config.draft_model
-            if self.config.draft_device == "cpu"
-            else None,
+            draft_device=self.config.draft_device,
+            draft_model=self.config.draft_model,
         )
         if (
             not isinstance(documents, Mapping)

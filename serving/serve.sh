@@ -7,7 +7,8 @@ exec python -m sglang.launch_server \
     --served-model-name "${MODEL_NAME:-flashmem}" \
     --host 127.0.0.1 --port "${PORT:-30014}" \
     --tp-size 1 --dtype bfloat16 --attention-backend triton --page-size 1 \
-    --max-running-requests 1 --max-total-tokens 16000 --schedule-policy fcfs \
-    --chunked-prefill-size -1 --disable-overlap-schedule --disable-cuda-graph \
+    --max-running-requests 1 --max-total-tokens "${MAX_TOTAL_TOKENS:-16000}" --schedule-policy fcfs \
+    --chunked-prefill-size -1 --disable-overlap-schedule \
+    --cuda-graph-bs 1 --cuda-graph-max-bs 1 \
     --enable-hierarchical-cache --hicache-ratio 2 --hicache-io-backend kernel \
     --hicache-write-policy write_back --disable-hicache-numa-detect

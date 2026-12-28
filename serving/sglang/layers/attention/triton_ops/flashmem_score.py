@@ -23,6 +23,10 @@ def _rows(
     BM: tl.constexpr = 16,
     BN: tl.constexpr = 64,
 ):
+    layer = tl.program_id(2)
+    Q += layer * M * H * D
+    K += layer * N * HK * D
+    LSE += layer * M * H
     h = tl.program_id(0)
     rows = tl.program_id(1) * BM + tl.arange(0, BM)
     cols = tl.arange(0, BN)
@@ -54,7 +58,7 @@ def _rows(
         maximum = updated
     lse = maximum + tl.log(total)
     tl.store(LSE + rows * H + h, lse, rows < M)
-    tl.store(ENT + rows * H + h, lse - weighted / total, rows < M)
+    tl.store(ENT + (layer * M + rows) * H + h, lse - weighted / total, rows < M)
 
 
 # Query and chunk lengths vary per request. Reuse the compiled kernel.
@@ -73,6 +77,10 @@ def _scores(
     BM: tl.constexpr = 16,
     BN: tl.constexpr = 64,
 ):
+    layer = tl.program_id(2)
+    Q += layer * M * H * D
+    K += layer * N * HK * D
+    LSE += layer * M * H
     h = tl.program_id(0)
     cols = tl.program_id(1) * BN + tl.arange(0, BN)
     rows = tl.arange(0, BM)
@@ -94,7 +102,31 @@ def _scores(
         lse = tl.load(LSE + query_rows * H + h, query_rows < M, 0.0)
         probabilities = tl.exp(logits - lse[:, None])
         summed += tl.sum(tl.where(query_rows[:, None] < M, probabilities, 0.0), 0)
-    tl.store(OUT + h * N + cols, summed / M, cols < N)
+    tl.store(OUT + (layer * H + h) * N + cols, summed / M, cols < N)
+
+
+def layer_attention_scores(q, k):
+    """Batch independent draft layers on the third Triton grid dimension."""
+    layers, m, h, d = q.shape
+    n, hk = k.shape[1:3]
+    if (
+        k.shape != (layers, n, hk, d)
+        or min(layers, m, h, n, hk, d) < 1
+        or h % hk
+        or not q.is_cuda
+        or q.device != k.device
+    ):
+        raise ValueError(
+            "Expected compatible [layers, tokens, heads, dim] CUDA projections"
+        )
+    q, k = q.float().contiguous(), k.float().contiguous()
+    lse = q.new_empty((layers, m, h))
+    entropy = torch.empty_like(lse)
+    partial = q.new_empty((layers, h, n))
+    bd = max(16, triton.next_power_of_2(d))
+    _rows[(h, triton.cdiv(m, 16), layers)](q, k, lse, entropy, m, n, h, hk, d, bd)
+    _scores[(h, triton.cdiv(n, 64), layers)](q, k, lse, partial, m, n, h, hk, d, bd)
+    return partial.mean(1), entropy.mean((1, 2))
 
 
 def paper_attention_scores(q, k, backend="triton"):
@@ -118,10 +150,5 @@ def paper_attention_scores(q, k, backend="triton"):
         return p.mean((0, 1, 2)), -(p * p.clamp_min(1e-20).log()).sum(-1).mean()
     if backend != "triton" or not q.is_cuda:
         raise ValueError("backend must be torch, or triton with CUDA tensors")
-    lse = torch.empty((m, h), device=q.device, dtype=torch.float32)
-    entropy = torch.empty_like(lse)
-    partial = torch.empty((h, n), device=q.device, dtype=torch.float32)
-    bd = triton.next_power_of_2(d)
-    _rows[(h, triton.cdiv(m, 16))](q, k, lse, entropy, m, n, h, hk, d, bd)
-    _scores[(h, triton.cdiv(n, 64))](q, k, lse, partial, m, n, h, hk, d, bd)
-    return partial.mean(0), entropy.mean()
+    scores, entropy = layer_attention_scores(q[None], k[None])
+    return scores[0], entropy[0]
