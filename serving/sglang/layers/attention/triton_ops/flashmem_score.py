@@ -23,6 +23,10 @@ def _rows(
     BM: tl.constexpr = 16,
     BN: tl.constexpr = 64,
 ):
+    layer = tl.program_id(2)
+    Q += layer * M * H * D
+    K += layer * N * HK * D
+    LSE += layer * M * H
     h = tl.program_id(0)
     rows = tl.program_id(1) * BM + tl.arange(0, BM)
     cols = tl.arange(0, BN)
@@ -54,7 +58,7 @@ def _rows(
         maximum = updated
     lse = maximum + tl.log(total)
     tl.store(LSE + rows * H + h, lse, rows < M)
-    tl.store(ENT + rows * H + h, lse - weighted / total, rows < M)
+    tl.store(ENT + (layer * M + rows) * H + h, lse - weighted / total, rows < M)
 
 
 # Query and chunk lengths vary per request. Reuse the compiled kernel.
@@ -73,6 +77,10 @@ def _scores(
     BM: tl.constexpr = 16,
     BN: tl.constexpr = 64,
 ):
+    layer = tl.program_id(2)
+    Q += layer * M * H * D
+    K += layer * N * HK * D
+    LSE += layer * M * H
     h = tl.program_id(0)
     cols = tl.program_id(1) * BN + tl.arange(0, BN)
     rows = tl.arange(0, BM)
@@ -94,7 +102,29 @@ def _scores(
         lse = tl.load(LSE + query_rows * H + h, query_rows < M, 0.0)
         probabilities = tl.exp(logits - lse[:, None])
         summed += tl.sum(tl.where(query_rows[:, None] < M, probabilities, 0.0), 0)
-    tl.store(OUT + h * N + cols, summed / M, cols < N)
+    tl.store(OUT + (layer * H + h) * N + cols, summed / M, cols < N)
+
+
+def layer_attention_scores(q, k):
+    """Batch independent draft layers on the third Triton grid dimension."""
+    layers, m, h, d = q.shape
+    n, hk = k.shape[1:3]
+    if (
+        k.shape != (layers, n, hk, d)
+        or min(layers, m, h, n, hk) < 1
+        or h % hk
+        or d != 64
+        or not q.is_cuda
+        or q.device != k.device
+    ):
+        raise ValueError("Expected matching CUDA Qwen2.5 draft projections")
+    q, k = q.float().contiguous(), k.float().contiguous()
+    lse = q.new_empty((layers, m, h))
+    entropy = torch.empty_like(lse)
+    partial = q.new_empty((layers, h, n))
+    _rows[(h, triton.cdiv(m, 16), layers)](q, k, lse, entropy, m, n, h, hk, d, d)
+    _scores[(h, triton.cdiv(n, 64), layers)](q, k, lse, partial, m, n, h, hk, d, d)
+    return partial.mean(1), entropy.mean((1, 2))
 
 
 def paper_attention_scores(q, k, backend="triton"):

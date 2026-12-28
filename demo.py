@@ -76,7 +76,7 @@ def main():
         "--mode",
         choices=["retrieve", "generate", "select", "reuse", "openai", "chat"],
         default="retrieve",
-        help="retrieve offline, select tokens on the server or CPU (select), "
+        help="retrieve offline, select tokens on the server, CPU or GPU (select), "
         "use SGLang natively (generate/reuse), "
         "use its OpenAI Completions endpoint (openai), or send retrieved text "
         "to OPENAI_BASE_URL via Chat Completions (chat, no KV controls)",
@@ -101,20 +101,20 @@ def main():
     parser.add_argument("--rate", type=float, default=0.3)
     parser.add_argument(
         "--draft-device",
-        choices=["server", "cpu"],
+        choices=["server", "cpu", "cuda"],
         default=FlashMEMConfig.draft_device,
-        help="Select tokens on the SGLang worker (default) or locally on CPU",
+        help="Select tokens on the SGLang worker (default) or locally on CPU or CUDA",
     )
     parser.add_argument(
         "--draft-model",
         default=FlashMEMConfig.draft_model,
-        help="Qwen checkpoint ID or local directory for --draft-device cpu (default: %(default)s)",
+        help="Qwen checkpoint ID or local directory for local drafts (default: %(default)s)",
     )
     parser.add_argument(
         "--backend",
         choices=["triton", "torch"],
         default="triton",
-        help="Scoring backend on the SGLang worker. CPU drafts always use PyTorch.",
+        help="Scoring backend on the SGLang worker. Local drafts use PyTorch on CPU and Triton on CUDA.",
     )
     args = parser.parse_args()
 
