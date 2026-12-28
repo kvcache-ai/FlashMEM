@@ -111,19 +111,21 @@ def layer_attention_scores(q, k):
     n, hk = k.shape[1:3]
     if (
         k.shape != (layers, n, hk, d)
-        or min(layers, m, h, n, hk) < 1
+        or min(layers, m, h, n, hk, d) < 1
         or h % hk
-        or d != 64
         or not q.is_cuda
         or q.device != k.device
     ):
-        raise ValueError("Expected matching CUDA Qwen2.5 draft projections")
+        raise ValueError(
+            "Expected compatible [layers, tokens, heads, dim] CUDA projections"
+        )
     q, k = q.float().contiguous(), k.float().contiguous()
     lse = q.new_empty((layers, m, h))
     entropy = torch.empty_like(lse)
     partial = q.new_empty((layers, h, n))
-    _rows[(h, triton.cdiv(m, 16), layers)](q, k, lse, entropy, m, n, h, hk, d, d)
-    _scores[(h, triton.cdiv(n, 64), layers)](q, k, lse, partial, m, n, h, hk, d, d)
+    bd = max(16, triton.next_power_of_2(d))
+    _rows[(h, triton.cdiv(m, 16), layers)](q, k, lse, entropy, m, n, h, hk, d, bd)
+    _scores[(h, triton.cdiv(n, 64), layers)](q, k, lse, partial, m, n, h, hk, d, bd)
     return partial.mean(1), entropy.mean((1, 2))
 
 
@@ -148,10 +150,5 @@ def paper_attention_scores(q, k, backend="triton"):
         return p.mean((0, 1, 2)), -(p * p.clamp_min(1e-20).log()).sum(-1).mean()
     if backend != "triton" or not q.is_cuda:
         raise ValueError("backend must be torch, or triton with CUDA tensors")
-    lse = torch.empty((m, h), device=q.device, dtype=torch.float32)
-    entropy = torch.empty_like(lse)
-    partial = torch.empty((h, n), device=q.device, dtype=torch.float32)
-    bd = triton.next_power_of_2(d)
-    _rows[(h, triton.cdiv(m, 16))](q, k, lse, entropy, m, n, h, hk, d, bd)
-    _scores[(h, triton.cdiv(n, 64))](q, k, lse, partial, m, n, h, hk, d, bd)
-    return partial.mean(0), entropy.mean()
+    scores, entropy = layer_attention_scores(q[None], k[None])
+    return scores[0], entropy[0]

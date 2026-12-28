@@ -60,12 +60,8 @@ class FlashMEM:
             self.config.server_url,
             openai_client=openai_client,
             model=self.config.model,
-            cpu_draft_model=self.config.draft_model
-            if self.config.draft_device == "cpu"
-            else None,
-            cuda_draft_model=self.config.draft_model
-            if self.config.draft_device == "cuda"
-            else None,
+            draft_device=self.config.draft_device,
+            draft_model=self.config.draft_model,
         )
         if (
             not isinstance(documents, Mapping)

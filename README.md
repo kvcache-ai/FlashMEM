@@ -79,14 +79,13 @@ python -m sglang.launch_server \
     --host 127.0.0.1 --port 30014 \
     --tp-size 1 --dtype bfloat16 --attention-backend triton --page-size 1 \
     --max-running-requests 1 --max-total-tokens 16000 --schedule-policy fcfs \
-    --chunked-prefill-size -1 --disable-overlap-schedule --disable-cuda-graph \
+    --chunked-prefill-size -1 --disable-overlap-schedule \
+    --cuda-graph-bs 1 --cuda-graph-max-bs 1 \
     --enable-hierarchical-cache --hicache-ratio 2 --hicache-io-backend kernel \
     --hicache-write-policy write_back --disable-hicache-numa-detect
 ```
 
 </details>
-
-For Qwen3-8B on an RTX 4090 or 4090 D, see [Fast Qwen3 prefill](serving/README.md#fast-qwen3-prefill) for the optional reader optimizations and local CUDA draft.
 
 ### 3. Save KV once and ask two questions
 
@@ -97,7 +96,7 @@ source .venv/bin/activate
 python demo.py --mode reuse --rate 0.30
 ```
 
-By default, SGLang runs both selection and generation. Add `--draft-device cpu` to `reuse` or `openai` to keep the draft on the client. The SGLang reader still saves KV and generates answers.
+By default, SGLang runs both selection and generation. Use `--draft-device cpu` or [`--draft-device cuda`](serving/README.md#qwen3-prefill-and-local-cuda-draft) with `reuse` or `openai` to run the draft locally. The SGLang reader still saves KV and generates answers.
 
 In Python, `save_kv()` caches each passage independently. Each `query()` ranks passages and selects tokens in the retrieved order before generation.
 
@@ -122,7 +121,7 @@ for item in questions:
 
 The three counts cover the retrieved documents. The question is always computed in full. Run `python demo.py --mode generate` for full prefill.
 
-Set `draft_device="cpu"` in `FlashMEMConfig` for local selection. To inspect scores before saving KV, call `rag.select(questions[0]["question"])`.
+Set `draft_device="cpu"` or `draft_device="cuda"` in `FlashMEMConfig` for local selection. To inspect scores before saving KV, call `rag.select(questions[0]["question"])`.
 
 After a worker restart or cache eviction, call `rag.save_kv(refresh=True)` to rebuild the cache.
 
@@ -283,7 +282,9 @@ Recomputing 30% of eligible cached tokens cuts P95 TTFT from 7.69 s to 2.42 s at
 │   ├── __init__.py                # Python API
 │   ├── rag.py                     # FlashMEM, FlashMEMConfig and Answer
 │   ├── retrieval.py               # In-memory BM25 passage ranking
-│   ├── cpu_draft.py               # Local Qwen draft and token selection
+│   ├── draft.py                   # Local Qwen projections and document cache
+│   ├── cpu_draft.py               # PyTorch token scoring
+│   ├── cuda_draft.py              # Batched Triton scoring and query graphs
 │   └── client.py                  # Native SGLang and OpenAI Completions
 ├── 📁 agent
 │   ├── __init__.py                # MemoryStore interface

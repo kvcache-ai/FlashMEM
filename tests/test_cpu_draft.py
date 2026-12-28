@@ -163,6 +163,7 @@ class CPUDraftTests(unittest.TestCase):
             io.BytesIO(b"{}"),
             io.BytesIO(b'{"tokens":[2,4]}'),
             io.BytesIO(b"{}"),
+            io.BytesIO(b'{"tokens":[0,4,0]}'),
             io.BytesIO(
                 b'{"text":"answer","meta_info":{"cached_tokens":5,"recomputation_rate":0.4}}'
             ),
@@ -175,7 +176,7 @@ class CPUDraftTests(unittest.TestCase):
         reqs = [call.args[0] for call in urlopen.call_args_list]
         self.assertEqual(
             [req.full_url.removeprefix(rag.config.server_url) for req in reqs],
-            ["/v1/tokenize", "/generate", "/v1/tokenize", "/generate", "/generate"],
+            ["/v1/tokenize", "/generate"] * 3,
         )
         payloads = [json.loads(req.data) for req in reqs]
         self.assertTrue(
@@ -185,6 +186,8 @@ class CPUDraftTests(unittest.TestCase):
             )
         )
         self.assertEqual(payloads[0]["prompt"], payloads[1]["text"])
+        self.assertEqual(payloads[-2]["prompt"], "Question: beta\nAnswer:")
+        self.assertEqual(payloads[-1]["input_ids"], [2, 4, 1, 3, 5, 0, 4, 0])
         self.assertEqual(
             payloads[-1]["fusionrag_params"]["recompute_idx"], expected["positions"]
         )

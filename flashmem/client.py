@@ -18,31 +18,29 @@ class Client:
         *,
         openai_client=None,
         model: str = "flashmem",
-        cpu_draft_model: str | None = None,
-        cuda_draft_model: str | None = None,
+        draft_device: str = "server",
+        draft_model: str | None = None,
     ):
         self.endpoint = url.rstrip("/") + "/generate"
         self.tokenize_endpoint = url.rstrip("/") + "/v1/tokenize"
         self.openai = openai_client
         self.model = model
-        if cpu_draft_model and cuda_draft_model:
-            raise ValueError("Choose one local draft device")
-        self.cpu_draft_model = cpu_draft_model
-        self.cuda_draft_model = cuda_draft_model
+        self.draft_device = draft_device
+        self.draft_model = draft_model
         self._reader_ids: dict[str, list[int]] = {}
 
     @cached_property
     def _draft(self):
-        if self.cuda_draft_model is not None:
+        if self.draft_device == "cuda":
             try:
                 from .cuda_draft import CUDADraft
 
-                return CUDADraft(self.cuda_draft_model)
+                return CUDADraft(self.draft_model)
             except ImportError as error:
                 raise ValueError(
                     "Install the prepared SGLang runtime for the CUDA draft"
                 ) from error
-        if self.cpu_draft_model is None:
+        if self.draft_device == "server":
             return None
         try:
             from .cpu_draft import CPUDraft
@@ -50,7 +48,7 @@ class Client:
             raise ValueError(
                 "Install CPU draft support with python -m pip install -e '.[cpu]'"
             ) from error
-        return CPUDraft(self.cpu_draft_model)
+        return CPUDraft(self.draft_model)
 
     def generate(
         self, text: str | list[int], max_new_tokens: int = 32, **params
@@ -128,8 +126,6 @@ class Client:
         backend: str = "triton",
     ) -> dict:
         """Rank the concatenated document tokens in the caller's order."""
-        if self.cuda_draft_model is not None and backend != "triton":
-            raise ValueError("The CUDA draft uses the Triton backend")
         if self._draft is not None:
             return self._draft.score(chunk_ids, query, rate)
         return self._selector(
@@ -173,7 +169,7 @@ class Client:
             prefix_prompt_list=[],
         )
 
-        if self.cuda_draft_model is not None and self.openai is None:
+        if self._draft is not None and self.openai is None:
             self._reader_ids[chunk] = tokens
 
     def read(
@@ -181,12 +177,13 @@ class Client:
     ) -> dict:
         """Read already saved chunks. Tokenize each as it was prepared."""
         prefix = "".join(chunks)
-        prompt = prefix + query
-        if self._reader_ids and all(chunk in self._reader_ids for chunk in chunks):
+        if chunks and all(chunk in self._reader_ids for chunk in chunks):
             # Reuse the verified reader IDs, in retrieval order. Let the reader
             # tokenize the short suffix even when the draft vocabulary differs.
             prompt = [token for chunk in chunks for token in self._reader_ids[chunk]]
             prompt.extend(self._tokenize(query))
+        else:
+            prompt = prefix + query
         return self.generate(
             prompt,
             max_tokens,

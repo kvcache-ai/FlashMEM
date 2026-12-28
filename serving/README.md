@@ -28,7 +28,8 @@ python -m sglang.launch_server \
     --host 127.0.0.1 --port 30014 \
     --tp-size 1 --dtype bfloat16 --attention-backend triton --page-size 1 \
     --max-running-requests 1 --max-total-tokens 16000 --schedule-policy fcfs \
-    --chunked-prefill-size -1 --disable-overlap-schedule --disable-cuda-graph \
+    --chunked-prefill-size -1 --disable-overlap-schedule \
+    --cuda-graph-bs 1 --cuda-graph-max-bs 1 \
     --enable-hierarchical-cache --hicache-ratio 2 --hicache-io-backend kernel \
     --hicache-write-policy write_back --disable-hicache-numa-detect
 ```
@@ -72,28 +73,23 @@ python demo.py --mode reuse --corpus examples/locomo/passages.json --top-k 2 \
     --question "Where does Andrew want to live to give their dog a large, open space to run around?"
 ```
 
-## Fast Qwen3 prefill
+## Qwen3 prefill and local CUDA draft
 
-The optional fast path targets Qwen3-8B BF16 on one SM89 GPU (RTX 4090 or 4090 D), with TP 1, a single request and the pinned PyTorch 2.9.1 runtime. Prepare a fresh runtime as above. To replace an older build without overwriting it, run `bash serving/prepare.sh build/sglang-fast` and install `build/sglang-fast/python` instead.
+Qwen3 uses Triton for scattered queries and FlashAttention for the contiguous suffix when available. Both use the original token positions. For single-request generation, the final layer writes all new KV before computing the last output row.
 
-Start the reader on an idle GPU. Allow enough KV slots for the prompt and generated tokens.
-
-```bash
-CUDA_VISIBLE_DEVICES=0 MODEL=Qwen/Qwen3-8B FLASHMEM_FAST_PREFILL=1 \
-  MAX_TOTAL_TOKENS=21504 bash serving/serve.sh
-```
-
-In a second terminal, run the native example in the same environment.
+Start the reader with enough KV slots for the prompt and generated tokens.
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python demo.py --mode reuse --draft-device cuda --rate 0.20
+MODEL=Qwen/Qwen3-8B MAX_TOTAL_TOKENS=21504 bash serving/serve.sh
 ```
 
-The reader and draft are independent options. Omit `--draft-device cuda` to use the server selector. In Python, set `FlashMEMConfig(draft_device="cuda", recompute_rate=0.20)`. The local CUDA draft requires the prepared SGLang package and Qwen2.5-0.5B-Instruct. It keeps document keys on the GPU, scores four layers together and captures a query graph on first use of each length from 4 to 48 tokens. Other lengths run eagerly. Allow extra GPU memory for the draft, its key bank and graph buffers. Use one request at a time. The native client checks document token IDs at save time and sends the cached IDs in retrieval order. The reader still tokenizes the question suffix.
+Run the CUDA draft in a second terminal.
 
-For a full document cache hit, the reader corrects RoPE as each layer loads and uses a view for contiguous KV slots. Scattered queries use a Triton kernel with absolute positions. The contiguous suffix uses causal FlashAttention. Every query can attend to its full causal history. When at least 480 trailing rows are contiguous and the prefill is longer, the last layer writes all new KV but computes attention outputs and the MLP for only those 480 rows. Dense prefill uses the same suffix optimization. Unsupported layouts, partial hits, logprob and hidden-state requests stay on the original attention path.
+```bash
+python demo.py --mode reuse --draft-device cuda --rate 0.30
+```
 
-The launcher also enables batch-one decode graphs in fast mode. Unset `FLASHMEM_FAST_PREFILL` to restore the default launcher. Compare dense and reuse requests on the same warmed reader with the same inputs and selection policy. The short LoCoMo example checks the API. The README video used long HotpotQA prompts and reserved part of the recomputation budget for the prompt header and trailing documents. The example uses ordinary score ranking, so its timing and selection will differ.
+Both local drafts score the last half of the model. The CUDA draft batches four layers at a time and reuses graphs for queries of 4 to 48 tokens. The native client reuses document token IDs in retrieval order and sends only the question suffix for tokenization.
 
 ## Run the draft on CPU
 
@@ -247,6 +243,7 @@ With `.[cpu,openai]` installed, run `python -m unittest discover -s tests`. The 
 Use a dedicated server for the service test because it clears that worker's selector cache. The kernel and RoPE tests require CUDA. The two demo runs check the native and OpenAI-compatible KV paths.
 
 ```bash
+python serving/tests/test_flashmem_prefill.py
 python serving/tests/test_flashmem_selection_kernel.py
 python serving/tests/test_flashmem_selection_rope.py
 python serving/tests/test_flashmem_selection_service.py --url http://127.0.0.1:30014
@@ -254,7 +251,7 @@ python demo.py --mode reuse
 python demo.py --mode openai
 ```
 
-On an idle SM89 GPU, run `python serving/tests/test_flashmem_prefill.py` in the prepared environment. It checks the dense and split paths against FP32 attention, including shuffled KV slots, a partial query tile, the final layer and four-layer scoring. No model download is required.
+The prefill test uses synthetic tensors on a FlashAttention-capable GPU. It compares dense and scattered queries, shuffled KV slots, final-row output and batched draft scoring with FP32 references.
 
 ## Source and license
 
